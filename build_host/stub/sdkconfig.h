@@ -1,0 +1,3 @@
+#pragma once
+#define CONFIG_CSI_TX_ICMP_PAYLOAD 32
+#define CONFIG_CSI_TX_UDP_PORT 5555

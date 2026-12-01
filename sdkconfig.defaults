@@ -1,0 +1,8 @@
+# TX A-MPDU off: the generator sends one small frame per tick, so aggregation
+# gains nothing and a Block-Ack session only adds variables to the sensed link.
+# ESPectre mandates the same setting on the RX (docs/SDK.md:118-119).
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
+
+# Finer scheduler tick. Not required for pacing (esp_timer has its own clock),
+# but it keeps the notify-to-send latency short.
+CONFIG_FREERTOS_HZ=1000

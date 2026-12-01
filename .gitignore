@@ -1,0 +1,22 @@
+# Build outputs
+build/
+build_*_*/
+
+# Configuration files
+sdkconfig
+sdkconfig.old
+
+# IDF Component Manager
+managed_components/
+dependencies.lock
+
+# Python / Testing / CI (optional)
+__pycache__/
+.pytest_cache/
+pytest_embedded_log/
+*.log
+
+# IDE & OS files (optional)
+.vscode/
+.DS_Store
+Thumbs.db

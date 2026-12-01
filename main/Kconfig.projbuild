@@ -1,0 +1,159 @@
+menu "CSI TX access point"
+
+    #
+    # Every block below maps to one module and one doc file:
+    #   AP identity / Targets  -> wifi_ap   (docs_EN/wifi_ap.md)
+    #   Radio                  -> tx_board  (docs_EN/board.md)
+    #   Traffic                -> tx_gen + tx_frame
+    #   Diagnostics            -> tx_stats  (docs_EN/tx_stats.md)
+    #
+
+    config CSI_TX_AP_SSID
+        string "AP SSID"
+        default "csi-tx-ap"
+        help
+            Use the same SSID/password the RX is already provisioned for to
+            avoid re-provisioning it. Zone changes are what this project
+            exists to avoid, so prefer leaving the RX untouched.
+
+    config CSI_TX_AP_PASSWORD
+        string "AP password (WPA2-PSK, 8..63 chars; empty = open network)"
+        default "changeme123"
+
+    choice CSI_TX_AP_BAND
+        prompt "AP band"
+        default CSI_TX_AP_BAND_2G
+        help
+            Two mutually exclusive branches, because the band decides the
+            protocol set, the channel numbering and the RX setting that must
+            match it.
+
+            The RX is NOT switched by this firmware: its own band policy is
+            build-time (ESPECTRE_WIFI_BAND_2G / _5G / _AUTO). An AP on the
+            wrong band for that policy will simply never see the RX associate.
+
+        config CSI_TX_AP_BAND_2G
+            bool "2.4 GHz (validated: 11b/g/n HT20)"
+        config CSI_TX_AP_BAND_5G
+            bool "5 GHz (measured-unvalidated: 11a/n/ac HT20)"
+    endchoice
+
+    config CSI_TX_AP_CHANNEL_2G
+        int "2.4 GHz channel"
+        range 1 13
+        default 6
+        depends on CSI_TX_AP_BAND_2G
+        help
+            Fixed channel. Pick the quietest one (scan with a phone/laptop).
+            The RX follows the AP, so nothing to configure there.
+
+    config CSI_TX_AP_CHANNEL_5G
+        int "5 GHz channel (primary 20 MHz)"
+        range 36 165
+        default 36
+        depends on CSI_TX_AP_BAND_5G
+        help
+            A 20 MHz centre channel of the UNII bands. Valid values are spaced
+            four apart from 36 (36..64) and from 149 (149..165); the driver
+            rejects anything else, and the rejection is fatal at boot rather
+            than silently falling back to a default channel.
+
+    # Derived so the code has one name to read, whichever branch was chosen.
+    config CSI_TX_AP_CHANNEL
+        int
+        default 6 if CSI_TX_AP_BAND_2G
+        default 36 if CSI_TX_AP_BAND_5G
+
+    config CSI_TX_AP_MAX_STA
+        int "Maximum associated stations"
+        range 1 4
+        default 3
+        help
+            RX ESP32 + the collection machine + one spare.
+
+    config CSI_TX_TARGET_MACS
+        string "Target station MACs (comma separated, aa:bb:cc:dd:ee:ff)"
+        default ""
+        help
+            Only these stations receive CSI traffic (max 4). EMPTY = every
+            station that gets a DHCP lease, which includes the collection
+            machine. Recommended: put the RX ESP32 station MAC here.
+
+    config CSI_TX_POWER_DBM
+        int "Max TX power in dBm (0 = driver default)"
+        range 0 20
+        default 0
+
+    choice CSI_TX_RATE
+        prompt "Fixed TX rate"
+        default CSI_TX_RATE_AUTO
+        help
+            A fixed rate makes recordings comparable between sessions.
+            Mirrors ESPectre's CONFIG_ESPECTRE_WIFI_TX_RATE_MBPS values.
+            If the RX rejects the selected PHY the driver falls back to
+            automatic rates and logs a warning.
+
+        config CSI_TX_RATE_AUTO
+            bool "Automatic (driver picks)"
+        config CSI_TX_RATE_6M
+            bool "6 Mbps legacy OFDM"
+        config CSI_TX_RATE_MCS0
+            bool "6.5 Mbps HT20 MCS0 long GI (needs 802.11n)"
+    endchoice
+
+    choice CSI_TX_MODE
+        prompt "CSI traffic type"
+        default CSI_TX_MODE_PING
+        help
+            ICMP echo is the default: the RX accepts unicast Echo Requests in
+            external mode and the reply gives it an uplink frame. UDP marker
+            is the byte-for-byte equivalent of the desktop generator.
+
+        config CSI_TX_MODE_PING
+            bool "ICMP echo request (unicast)"
+        config CSI_TX_MODE_UDP
+            bool "UDP marker (4-byte ghost marker)"
+    endchoice
+
+    config CSI_TX_PPS
+        int "Packets per second per target"
+        range 1 500
+        default 100
+        help
+            MUST equal the RX's csi_target_pps. That value is a build-time
+            setting on the RX (it is not PATCH-able), so the two are changed
+            together and read back in the acceptance run.
+
+    config CSI_TX_UDP_PORT
+        int "UDP marker port"
+        range 1 65535
+        default 5555
+        help
+            Port the 4-byte marker is sent to. Not used while the traffic type
+            is ICMP echo; the option stays visible so the port is always
+            defined and can be inspected when switching traffic type.
+
+    config CSI_TX_ICMP_PAYLOAD
+        int "ICMP echo payload bytes"
+        range 0 56
+        default 32
+        depends on CSI_TX_MODE_PING
+        help
+            ESPectre's own echo carries no payload; 32 bytes of 0xA5 keep the
+            frame long enough to be measurably captured. Set 0 to reproduce
+            ESPectre's internal generator exactly.
+
+    config CSI_TX_DSCP
+        int "DSCP value for generated IP traffic"
+        range 0 63
+        default 46
+        help
+            ESPectre's generators use 46 (Expedited Forwarding). On ESP-IDF
+            this maps to the AC_VI WMM queue. Set 0 for best effort.
+
+    config CSI_TX_STATS_PERIOD_S
+        int "Statistics log period (seconds)"
+        range 1 600
+        default 5
+
+endmenu
