@@ -146,7 +146,207 @@ firmware in one shot, and that pair should have been the **first** step.
 
 ---
 
-## Test 2 — TX and RX as two physical ESP32-C5 boards
+## Test 2 — TX AP on 5 GHz, stock ESPectre RX, CSI pulled to the laptop
+
+**Date:** 2026-12-02 · **Status: PASS** for the question it was written to answer
+("can CSI be produced and captured yet"). **Scope:** 5 GHz SoftAP, association of
+a second ESP32-C5 running ESPectre **without reflashing it**, TX as the only
+traffic source, and CSI delivery to the laptop over HTTP. **No collection app
+was used.**
+
+### Topology
+
+```text
+          TX ESP32-C5                         RX ESP32-C5 (ESPectre, stock, 5 GHz auto)
+          SoftAP csi-tx-ap, ch36    ◀──CSI──  d0:cf:13:e5:6f:38
+          192.168.4.1, 5 GHz,                  192.168.4.2, :62587 direct HTTP
+          UDP marker generator
+                     ▲
+                     │ join csi-tx-ap, 192.168.4.4
+                laptop (curl only)
+```
+
+Only **one** radio link carries the CSI frames (TX → RX). The laptop is a third
+station on the same AP and only *reads* the RX's HTTP stream; it never carries
+the stimulus, which is what removes the router from the path compared with the
+desktop-AP runs.
+
+### Configuration
+
+| Setting | Value |
+|---|---|
+| `CONFIG_CSI_TX_AP_BAND` | 5 GHz (`WIFI_BAND_MODE_5G_ONLY`) |
+| `CONFIG_CSI_TX_AP_CHANNEL` | 36 |
+| `CONFIG_CSI_TX_MODE` | `UDP_MARKER` |
+| `CONFIG_CSI_TX_PPS` | 100 |
+| `CONFIG_CSI_TX_UDP_PORT` | 5555 |
+| `CONFIG_CSI_TX_TARGET_MACS` | `d0:cf:13:e5:6f:38` (RX only) |
+| RX firmware | ESPectre **unchanged** — `wifi_band_policy` stayed `auto` |
+
+```bash
+# TX side
+idf.py build && idf.py -p /dev/ttyACM0 flash
+idf.py -p /dev/ttyACM0 monitor --no-reset     # never plain monitor: it resets the chip
+
+# laptop side, while joined to csi-tx-ap
+python3 - <<'EOF'                              # find the RX: the only host answering
+import subprocess
+for h in ("192.168.4.2", "192.168.4.3", "192.168.4.4"):
+    code = subprocess.run(["curl","-s","-o","/dev/null","-w","%{http_code}",
+        "--max-time","2","-H","Origin: https://test.espectre.dev",
+        f"http://{h}:62587/espectre/v1/health"], capture_output=True, text=True).stdout
+    print(h, "->", code)
+EOF
+curl -sS --max-time 5 -H "Origin: https://test.espectre.dev" \
+     -D /tmp/csi_headers.txt -o /tmp/csi_probe.bin \
+     "http://192.168.4.2:62587/espectre/v1/csi"
+```
+
+### TX-side evidence (serial)
+
+```text
+I (xxx) tx_board: band=5g proto=0x34 bw=20MHz ch=36
+I (xxx) gen: socket bound to AP address 192.168.4.1
+I (xxx) gen: mode=udp-marker pps=100 period=10000 us dscp=46
+I (xxx) tx_ap: station d0:cf:13:e5:6f:38 joined (aid=1)
+I (xxx) tx_ap: lease d0:cf:13:e5:6f:38 -> 192.168.4.2 (allowed=1)
+I (xxx) gen: targets=1 tx=100.0/s (want 100 x targets) err=0 coalesced=0
+```
+
+`proto=0x34` = `11A|11N|11AC`; no `0x40`, so the AX pin still holds on 5 GHz.
+
+### RX-side evidence
+
+RX console during the pull:
+
+```text
+gen:0.0 tx:0.0 rx:100.2 cb:100.2 accepted:99.2 hwerr:0.0 occ:100%
+```
+
+`gen:0.0` and `tx:0.0` are the proof that the RX generated nothing itself: every
+CSI frame it measured was triggered by a TX marker.
+
+### HTTP and payload evidence
+
+```text
+HTTP/1.1 200 OK
+Content-Type: application/octet-stream
+Transfer-Encoding: chunked
+Access-Control-Allow-Origin: https://test.espectre.dev
+curl: (28) Operation timed out after 5000 ms with 125748 bytes received
+```
+
+`125748` bytes decodes with the V8 schema of
+`rt-wireless-sensing/src/csi_header.rs` + `src/decoder.rs`:
+
+| Property | Observed |
+|---|---|
+| Framing | magic `0x52505345`, prefix 60 B, record 192 B (64 header + 128 payload), leftover **0** |
+| Records | **499**, `stream_sequence 1 → 499`, `fresh_record_total 499`, `raw_drop_total 0`, `raw_send_backpressure_total 0` |
+| Cadence | `device_ticks_us` span 4980 ms, median delta **10 001 µs** → exactly 100 pps |
+| Chip / flags | `chip_code 5` = C5, `flags 0x0A` = FRESH \| `wifi_rx_ts` valid |
+| Radio | `channel 36`, PHY **vht**, LTF **vht-ltf**, width 20 MHz, `num_sc 64` |
+| Signal | RSSI −46 dBm, noise floor −99 dBm, 90.6 % of I/Q slots non-zero, null bins (0,1) zero, per-record mean \|H\| 742 … 9391 |
+
+### What this proves
+
+1. The TX firmware drives a **5 GHz** SoftAP at channel 36 and pins the protocol
+   mask to 11A/11N/11AC (`0x34`).
+2. A **stock** ESPectre RX ESP32-C5 associates to it with no rebuild and no band
+   override (`wifi_band_policy: auto`), landing on `ch:36`.
+3. The MAC allowlist admits it by event: `allowed=1`, `targets=1`.
+4. The TX is the **only** stimulus (`gen:0.0 tx:0.0 rx:100.2` at the RX).
+5. CSI is generated, recorded, and readable over HTTP at 100 records/s with zero
+   drops and zero backpressure, and it is *real* CSI — VHT 20 MHz, 64
+   subcarriers, RSSI −46 dBm, moving amplitude.
+
+### What this does **not** prove
+
+- **The 499-record file is a 5 s window** cut by `curl --max-time 5`. It
+  establishes format, rate, and ordering, not long-run stability.
+- **Pacing phase is still unmeasured at the RX.** Test 1's
+  `max_gap_in_periods 2.58` was measured at a laptop NIC; the target
+  (`< 1.5`) has neither been confirmed nor refuted here.
+- **No collection app ran.** `rt-wireless-sensing --marker-free` (which sends
+  nothing, keeps the device in `external`, and writes
+  `capture_v8_marker_free.bin`) has not been exercised against this AP.
+- Detection quality was not scored; `occ:100%` is occupancy of the admission
+  grid, not an accuracy measurement.
+
+### Prerequisites without which this test fails
+
+| # | Requirement | Why |
+|---|---|---|
+| 1 | `Origin: https://test.espectre.dev` on **every** request | Without it the API returns a 15-byte body `Origin required` (HTTP 403). It looks like an empty stream and is the single most misleading failure mode of this test. |
+| 2 | Do not use `idf.py monitor` without `--no-reset` | A plain `monitor` resets the chip, dropping the RX's association mid-run. |
+| 3 | Never hold `/dev/ttyACM0` while flashing/provisioning | `Improv provisioning failed: … multiple access on port?` was caused by a monitor holding the port. |
+| 4 | Confirm the address you probe is **not** the laptop | A ping to yourself answers in `0.049 ms`; a real Wi-Fi round trip is `~1.3 ms`. Check `ip -4 addr show wlan0` first. |
+| 5 | `192.168.4.2` is not reserved | DHCP hands `.2` to the first station; the RX and the laptop can swap roles between runs. Always re-scan. |
+| 6 | `ip neigh` cannot find the RX | The RX initiates nothing, so it only appears in the ARP table after something has talked to it. The `/health` scan above is the reliable discovery method. |
+
+### Why HTTP and not the serial console
+
+The serial port is the only other candidate transport, and it is where the same
+CSI counters (`rx:100.2 cb:100.2 occ:100%`) are already readable. It is fine for
+that — text at a few hundred bytes per second — and hopeless for the I/Q payload.
+The arithmetic, using this test's own numbers:
+
+| Quantity | Per record | At 100 records/s |
+|---|---|---|
+| HTTP prefix | 60 B | 6 000 B/s |
+| CSI V8 record header | 64 B | 6 400 B/s |
+| I/Q payload (64 subcarriers × 2 × int16) | 128 B | 12 800 B/s |
+| **Total** | **252 B** | **25 200 B/s = 201 600 bit/s** |
+
+Against real serial links:
+
+- **115 200 baud** (the `monitor` default) moves 11 520 B/s of payload capacity →
+  the stream needs **2.19×** that capacity; adding the console logs makes it worse.
+- **921 600 baud**, the fastest common bridge setting, moves 92 160 B/s →
+  enough in theory (3.66× headroom), but not enough in practice: the same port
+  also carries the console log, and the reader must not stall the Wi-Fi task.
+- **3 Mbaud USB-Serial-JTAG** is fast enough yet not a stable answer: the CSI
+  callback runs in the Wi-Fi task, so a blocking `uart_write_bytes` with a full
+  TX FIFO stalls the receiver and creates the drops the transfer was supposed to
+  prevent.
+
+And the cost is not only bandwidth. Any serial framing would have to re-invent
+what HTTP already provides for free:
+
+| Need | Serial would have to add | HTTP/V8 already has it |
+|---|---|---|
+| Framing and resync | custom start marker + length + escaping of `0xC0`-like bytes | 60-byte prefix with magic + `record_len` |
+| Loss visibility | sequence field, otherwise gaps are invisible | `stream_sequence`, `fresh_record_total`, `raw_drop_total` |
+| Multiple consumers | one open port only | one `/csi` session, plus `/health`, `/wifi`, `/sensing` beside it |
+| Distance | cable length, no isolation | the Wi-Fi link the device already needs for CSI |
+| Backpressure | device-side throttle, which biases the dataset | fixed 16-record ring with an explicit drop counter |
+
+That last row is the decisive one, and it is the documented reason for the
+choice: ESPectre deliberately refuses to let transport feedback decide *which*
+records reach the dataset
+(`espectre docs/adr/2026-07-03-unify-raw-csi-collection-over-http.md`,
+"Pace or replace samples inside the HTTP data plane — Rejected"). A dropped
+record must appear as a sequence gap, not be silently replaced by a fresher
+sample. A serial link at 115 200 baud cannot even carry the stream, so it would
+force exactly the throttling and selection the design forbids.
+
+The consequence for the test bench is the one that surprises people: because the
+CSI leaves the RX as HTTP over its own Wi-Fi interface, the laptop must be on the
+**same** network as the RX whenever it wants the payload. On `csi-tx-ap` that
+costs internet access for the duration of the capture. That is a topology
+property of the transport, not a misconfiguration — the serial console stays
+available for status (`occ:100%`, `rssi`, counters) at the same time, but it can
+never deliver the I/Q samples.
+
+### Follow-up
+
+The next entry is the marker-free collection run
+(`rt-wireless-sensing --marker-free`), which keeps the device in `external` mode,
+sends no markers of its own, and must record ~100 records/s from the TX alone.
+
+---
+
+## Test 3 — TX and RX as two physical ESP32-C5 boards
 
 **Status: pending.** Needs both boards and a room.
 

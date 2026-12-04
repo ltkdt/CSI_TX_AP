@@ -49,9 +49,9 @@ docs_EN/, docs_VN/    per-module docs in two languages
 Verification is tracked separately from the per-module docs, because it belongs
 to the system rather than to one file:
 
-| Document | Contents |
-|---|---|
-| [Verify.md](Verify.md) | Hardware acceptance log: test 1 (TX AP + UDP marker path, laptop as stand-in RX, **PASS** with an open pacing-phase issue) and test 2 (TX + RX boards, **pending**) |
+| Document | Contents | Docs |
+|---|---|---|
+| **Verify** | Hardware acceptance log: test 1 (TX AP + UDP marker path, laptop as stand-in RX, **PASS** with an open pacing-phase issue), test 2 (5 GHz AP + stock ESPectre RX + HTTP CSI pull, **PASS**), test 3 (TX + RX boards over a runtime collection) | [EN](docs_EN/verify.md) · [VN](docs_VN/verify.md) |
 
 Tools that need no ESP-IDF:
 

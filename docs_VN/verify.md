@@ -130,7 +130,160 @@ Bài học rút ra: kết hợp `tcpdump` với một raw socket probe giúp ph�
 
 ---
 
-## Bài kiểm thử 2 — TX và RX là hai bo mạch ESP32-C5 vật lý
+## Bài kiểm thử 2 — TX AP băng tần 5 GHz, RX chạy ESPectre nguyên bản, CSI được kéo về laptop
+
+**Ngày:** 2026-12-02 · **Trạng thái: ĐẠT (PASS)** cho đúng câu hỏi mà bài kiểm thử này đặt ra ("liệu CSI đã được tạo và thu được hay chưa"). **Phạm vi:** SoftAP băng tần 5 GHz, bo mạch ESP32-C5 thứ hai chạy ESPectre kết nối được **mà không cần nạp lại firmware**, TX là nguồn phát lưu lượng duy nhất, và CSI được truyền về laptop qua HTTP. **Chưa dùng ứng dụng thu thập nào.**
+
+### Mô hình kết nối (Topology)
+
+```text
+          TX ESP32-C5                         RX ESP32-C5 (ESPectre, nguyên bản, 5 GHz auto)
+          SoftAP csi-tx-ap, ch36    ◀──CSI──  d0:cf:13:e5:6f:38
+          192.168.4.1, 5 GHz,                  192.168.4.2, :62587 direct HTTP
+          UDP marker generator
+                     ▲
+                     │ join csi-tx-ap, 192.168.4.4
+                laptop (chỉ chạy curl)
+```
+
+Chỉ có **một** liên kết vô tuyến mang khung CSI (TX → RX). Laptop là trạm thứ ba trên cùng AP và chỉ *đọc* luồng HTTP của RX; nó không mang lưu lượng kích thích, và đây chính là điểm loại bỏ router khỏi đường truyền so với các lần đo qua desktop AP.
+
+### Cấu hình
+
+| Thiết lập | Giá trị |
+|---|---|
+| `CONFIG_CSI_TX_AP_BAND` | 5 GHz (`WIFI_BAND_MODE_5G_ONLY`) |
+| `CONFIG_CSI_TX_AP_CHANNEL` | 36 |
+| `CONFIG_CSI_TX_MODE` | `UDP_MARKER` |
+| `CONFIG_CSI_TX_PPS` | 100 |
+| `CONFIG_CSI_TX_UDP_PORT` | 5555 |
+| `CONFIG_CSI_TX_TARGET_MACS` | `d0:cf:13:e5:6f:38` (chỉ RX) |
+| Firmware RX | ESPectre **không thay đổi** — `wifi_band_policy` vẫn là `auto` |
+
+```bash
+# Phía TX
+idf.py build && idf.py -p /dev/ttyACM0 flash
+idf.py -p /dev/ttyACM0 monitor --no-reset     # tuyệt đối không dùng monitor trần: nó reset chip
+
+# Phía laptop, khi đã kết nối vào csi-tx-ap
+for h in 192.168.4.2 192.168.4.3 192.168.4.4; do
+  s=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
+      -H 'Origin: https://test.espectre.dev' "http://$h:62587/espectre/v1/health")
+  echo "$h -> $s"        # host trả 200 chính là RX
+done
+curl -sS --max-time 5 -H "Origin: https://test.espectre.dev" \
+     -D /tmp/csi_headers.txt -o /tmp/csi_probe.bin \
+     "http://192.168.4.2:62587/espectre/v1/csi"
+```
+
+### Bằng chứng phía TX (log serial)
+
+```text
+I (xxx) tx_board: band=5g proto=0x34 bw=20MHz ch=36
+I (xxx) gen: socket bound to AP address 192.168.4.1
+I (xxx) gen: mode=udp-marker pps=100 period=10000 us dscp=46
+I (xxx) tx_ap: station d0:cf:13:e5:6f:38 joined (aid=1)
+I (xxx) tx_ap: lease d0:cf:13:e5:6f:38 -> 192.168.4.2 (allowed=1)
+I (xxx) gen: targets=1 tx=100.0/s (want 100 x targets) err=0 coalesced=0
+```
+
+`proto=0x34` = `11A|11N|11AC`; không có bit `0x40`, nghĩa là chốt chặn AX vẫn giữ nguyên trên băng 5 GHz.
+
+### Bằng chứng phía RX
+
+Log console của RX trong lúc kéo dữ liệu:
+
+```text
+gen:0.0 tx:0.0 rx:100.2 cb:100.2 accepted:99.2 hwerr:0.0 occ:100%
+```
+
+`gen:0.0` và `tx:0.0` là bằng chứng RX không tự tạo lưu lượng: mọi khung CSI nó đo được đều do marker của TX kích thích.
+
+### Bằng chứng HTTP và dữ liệu I/Q
+
+```text
+HTTP/1.1 200 OK
+Content-Type: application/octet-stream
+Transfer-Encoding: chunked
+Access-Control-Allow-Origin: https://test.espectre.dev
+curl: (28) Operation timed out after 5000 ms with 125748 bytes received
+```
+
+`125748` byte giải mã được bằng schema V8 của `rt-wireless-sensing/src/csi_header.rs` + `src/decoder.rs`:
+
+| Thuộc tính | Giá trị quan sát được |
+|---|---|
+| Khung truyền | magic `0x52505345`, prefix 60 B, record 192 B (64 header + 128 payload), phần dư **0** |
+| Số bản ghi | **499**, `stream_sequence 1 → 499`, `fresh_record_total 499`, `raw_drop_total 0`, `raw_send_backpressure_total 0` |
+| Nhịp | dải `device_ticks_us` là 4980 ms, trung vị delta **10 001 µs** → đúng 100 pps |
+| Chip / flags | `chip_code 5` = C5, `flags 0x0A` = FRESH \| `wifi_rx_ts` hợp lệ |
+| Vô tuyến | `channel 36`, PHY **vht**, LTF **vht-ltf**, băng thông 20 MHz, `num_sc 64` |
+| Tín hiệu | RSSI −46 dBm, nhiễu nền −99 dBm, 90.6 % slot I/Q khác 0, bin null (0,1) bằng 0, trung bình \|H\| mỗi bản ghi 742 … 9391 |
+
+### Những gì bài kiểm thử này chứng minh được
+
+1. Firmware TX dựng được SoftAP **5 GHz** ở kênh 36 và ghim mặt nạ giao thức về 11A/11N/11AC (`0x34`).
+2. Một bo mạch RX ESP32-C5 chạy ESPectre **nguyên bản** kết nối được vào AP đó mà không cần build lại, không cần ép băng tần (`wifi_band_policy: auto`), và dừng đúng ở `ch:36`.
+3. Allowlist MAC nhận trạm theo sự kiện: `allowed=1`, `targets=1`.
+4. TX là nguồn kích thích **duy nhất** (`gen:0.0 tx:0.0 rx:100.2` tại RX).
+5. CSI được tạo, được ghi nhận và đọc được qua HTTP ở 100 bản ghi/giây, không mất gói, không backpressure — và đây là CSI thật: VHT 20 MHz, 64 sóng mang phụ, RSSI −46 dBm, biên độ biến thiên.
+
+### Những gì bài kiểm thử này **không** chứng minh được
+
+- **Tệp 499 bản ghi chỉ là cửa sổ 5 giây** bị `curl --max-time 5` cắt ngang. Nó chứng minh định dạng, tốc độ và thứ tự, không chứng minh độ ổn định dài hạn.
+- **Pha điều nhịp vẫn chưa đo tại RX.** Con số `max_gap_in_periods 2.58` của Bài 1 đo ở card Wi-Fi laptop; mục tiêu `< 1.5` chưa được xác nhận lẫn chưa bị bác bỏ ở đây.
+- **Chưa chạy ứng dụng thu thập nào.** `rt-wireless-sensing --marker-free` (không gửi marker, giữ thiết bị ở `external`, ghi ra `capture_v8_marker_free.bin`) chưa được chạy với AP này.
+- Chưa chấm chất lượng phát hiện; `occ:100%` là độ lấp đầy của lưới chấp nhận (admission grid), không phải một phép đo độ chính xác.
+
+### Các điều kiện tiên quyết bắt buộc (thiếu sẽ gây lỗi)
+
+| # | Điều kiện | Lý do |
+|---|---|---|
+| 1 | Gửi `Origin: https://test.espectre.dev` trong **mọi** request | Thiếu header này API trả về body 15 byte `Origin required` (HTTP 403). Nó trông giống một luồng rỗng và là kiểu lỗi gây hiểu nhầm nhiều nhất của bài kiểm thử này. |
+| 2 | Không chạy `idf.py monitor` mà thiếu `--no-reset` | `monitor` trần sẽ reset chip, làm RX mất kết nối giữa lần đo. |
+| 3 | Không giữ `/dev/ttyACM0` khi đang flash/provision | Lỗi `Improv provisioning failed: … multiple access on port?` trước đây do chính một phiên monitor giữ cổng. |
+| 4 | Kiểm tra địa chỉ mình đang probe **không phải** laptop | Ping chính mình trả về `0.049 ms`, còn một vòng Wi-Fi thật là `~1.3 ms`. Kiểm tra `ip -4 addr show wlan0` trước. |
+| 5 | Đừng mặc định `192.168.4.2` là RX | DHCP cấp `.2` cho trạm đầu tiên; RX và laptop có thể đổi vai giữa các lần chạy. Luôn quét lại. |
+| 6 | `ip neigh` không tìm ra RX | RX không khởi tạo kết nối nào nên chỉ xuất hiện trong bảng ARP sau khi có thứ gì đó nói chuyện với nó. Cách tìm đáng tin là quét `/health` như trên. |
+
+### Vì sao ESPectre chọn HTTP thay vì console serial
+
+Cổng serial là phương án truyền tải khả dĩ còn lại, và cũng chính là nơi đọc được các bộ đếm CSI như `rx:100.2 cb:100.2 occ:100%`. Nó phù hợp cho việc đó — văn bản vài trăm byte mỗi giây — và hoàn toàn bất khả thi với payload I/Q. Phép tính, dùng chính số liệu của bài kiểm thử này:
+
+| Đại lượng | Mỗi bản ghi | Ở 100 bản ghi/giây |
+|---|---|---|
+| HTTP prefix | 60 B | 6 000 B/s |
+| Header bản ghi CSI V8 | 64 B | 6 400 B/s |
+| Payload I/Q (64 sóng mang × 2 × int16) | 128 B | 12 800 B/s |
+| **Tổng** | **252 B** | **25 200 B/s = 201 600 bit/s** |
+
+So với các mức serial thực tế:
+
+- **115 200 baud** (mức mặc định của `monitor`) chỉ tải được 11 520 B/s → luồng dữ liệu cần **2.19×** dung lượng đó; cộng thêm log console thì càng tệ.
+- **921 600 baud**, mức cao nhất thường gặp trên bridge, tải được 92 160 B/s → đủ trên lý thuyết (dư 3.66×), nhưng không đủ trên thực tế: cùng cổng đó còn phải mang log console, và bên đọc không được phép làm nghẽn tác vụ Wi-Fi.
+- **3 Mbaud USB-Serial-JTAG** đủ nhanh nhưng không phải câu trả lời ổn định: callback CSI chạy trong tác vụ Wi-Fi, nên một `uart_write_bytes` bị chặn khi FIFO TX đầy sẽ làm nghẽn bộ thu và tạo ra đúng những lần mất gói mà việc chuyển sang serial định tránh.
+
+Và cái giá không chỉ là băng thông. Mọi khung truyền serial đều phải tự phát minh lại những gì HTTP đã có sẵn:
+
+| Nhu cầu | Serial phải tự thêm | HTTP/V8 đã có |
+|---|---|---|
+| Đóng khung và đồng bộ lại | marker bắt đầu + độ dài + escape các byte kiểu `0xC0` | prefix 60 byte có magic + `record_len` |
+| Nhìn thấy mất gói | trường sequence, nếu không khoảng trống là vô hình | `stream_sequence`, `fresh_record_total`, `raw_drop_total` |
+| Nhiều bên cùng đọc | chỉ một cổng mở tại một thời điểm | một phiên `/csi`, cùng `/health`, `/wifi`, `/sensing` |
+| Khoảng cách | giới hạn dây, không cách ly | chính liên kết Wi-Fi mà thiết bị đã cần để đo CSI |
+| Backpressure | phải giảm tốc phía thiết bị, làm lệch dataset | ring 16 bản ghi cố định kèm bộ đếm drop tường minh |
+
+Dòng cuối là lý do quyết định, và cũng là lý do được ghi lại trong tài liệu: ESPectre chủ động không cho phản hồi từ đường truyền quyết định *bản ghi nào* được vào dataset (`espectre docs/adr/2026-07-03-unify-raw-csi-collection-over-http.md`, mục "Pace or replace samples inside the HTTP data plane — Rejected"). Một bản ghi bị mất phải hiện ra thành khoảng trống sequence, không được lặng lẽ thay bằng mẫu mới hơn. Một liên kết serial 115 200 baud thậm chí không mang nổi luồng dữ liệu, nên nó sẽ buộc phải giảm tốc và chọn mẫu — đúng những gì thiết kế cấm.
+
+Hệ quả cho bàn đo là điều dễ gây bất ngờ: vì CSI rời RX dưới dạng HTTP trên chính giao diện Wi-Fi của nó, laptop **buộc phải** ở cùng mạng với RX mỗi khi muốn lấy payload. Trên `csi-tx-ap`, điều đó đồng nghĩa mất internet trong suốt thời gian thu. Đó là thuộc tính của đường truyền, không phải lỗi cấu hình — console serial vẫn dùng được song song để xem trạng thái (`occ:100%`, `rssi`, các bộ đếm), nhưng nó không bao giờ mang được mẫu I/Q.
+
+### Bước tiếp theo
+
+Mục tiếp theo là lần chạy thu thập ở chế độ marker-free (`rt-wireless-sensing --marker-free`), giữ thiết bị ở `external`, không tự gửi marker, và phải ghi được khoảng 100 bản ghi/giây chỉ nhờ TX.
+
+---
+
+## Bài kiểm thử 3 — TX và RX là hai bo mạch ESP32-C5 vật lý
 
 **Trạng thái: Đang chờ thực hiện (pending).** Cần có đủ cả hai bo mạch và phòng đo phù hợp.
 

@@ -20,3 +20,5 @@ pytest_embedded_log/
 .vscode/
 .DS_Store
 Thumbs.db
+
+secret.txt

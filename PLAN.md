@@ -44,7 +44,7 @@ question Q1 until it is answered.
 | **Q3** | What actually happens to the AP link while the STA dwells off-channel? | If RX association drops per dwell, CSI has periodic holes → dataset damage, mission failure. | measure: marker stream to the laptop while the uplink is active; count gaps and re-associations. |
 | **Q4** | Does a 5 GHz uplink force the *protocol* set to change? `WIFI_BAND_MODE_AUTO` forbids `esp_wifi_set_protocol`/`get_protocol` and requires the per-band forms (`esp_wifi.h:725-726`, `:746-747`). | If AUTO is the only way to get both bands, the current `set_protocols(WIFI_IF_AP, …)` call may need to become a dual-band mask, and the 2.4 GHz side must stay exactly `11B\|11G\|11N` with **no** `0x40`. | keep `WIFI_IF_AP` pinned via per-band setters; verify the read-back still shows `proto=0x07` on 2.4 GHz. |
 | **Q5** | Is the hotspot's band/channel stable, or does it roam between channels? | A moving uplink channel makes any dwell measurement meaningless and could drag the AP with it. | record the hotspot's channel across a session; refuse the uplink if it is not pinable. |
-| **Q6** | **Answered.** The laptop-as-RX test needs a `192.168.4.x` lease from the TX's own AP, and the client firewall must allow udp/5555. | Was blocking: two runs failed on the lease, and a later one on the client firewall (F17) — not on the generator. | Resolved by test 1: join `csi-tx-ap`, keep it pinned for the whole window, and `ufw allow in on wlan0 to any port 5555 proto udp`. See [`Verify.md`](Verify.md). |
+| **Q6** | **Answered.** The laptop-as-RX test needs a `192.168.4.x` lease from the TX's own AP, and the client firewall must allow udp/5555. | Was blocking: two runs failed on the lease, and a later one on the client firewall (F17) — not on the generator. | Resolved by test 1: join `csi-tx-ap`, keep it pinned for the whole window, and `ufw allow in on wlan0 to any port 5555 proto udp`. See [`docs_EN/verify.md`](docs_EN/verify.md). |
 
 ---
 
@@ -86,8 +86,8 @@ Ordered by how badly they would corrupt a dataset, not by likelihood.
 | F13 | Under `WIFI_BAND_MODE_AUTO`, the single-band protocol/bandwidth getters and setters return `ESP_ERR_NOT_SUPPORTED`; per-band forms are mandatory | `esp_wifi.h:725-726`, `:746-747`, `:767-768` |
 | F14 | On this board, AP-only already boots clean: `band=2g proto=0x07 bw=20MHz`, `SoftAP 'csi-tx-ap' ch6` | observed, `Memory.md` §7 |
 | F15 | The marker counter run failed because the laptop held a `10.136.x` lease, never an AP lease from the TX | `marker_count.log`, verified |
-| F16 | With the laptop on the AP and `ufw` allowing udp/5555 in, the marker path verifies end to end: `mean_pps 99.997`, `2001/2001` valid | `Verify.md` test 1 |
-| F17 | The client's `ufw` `INPUT policy drop` silently ate every marker while `tcpdump` still showed them — `AF_PACKET` taps before netfilter | `Verify.md` test 1, prerequisites |
+| F16 | With the laptop on the AP and `ufw` allowing udp/5555 in, the marker path verifies end to end: `mean_pps 99.997`, `2001/2001` valid | `docs_EN/verify.md` test 1 |
+| F17 | The client's `ufw` `INPUT policy drop` silently ate every marker while `tcpdump` still showed them — `AF_PACKET` taps before netfilter | `docs_EN/verify.md` test 1, prerequisites |
 
 ---
 
@@ -229,7 +229,7 @@ and counts markers. Exit: `mean_pps` within ±5 % of 100, `max_gap_in_periods �
 board shows `gen: targets=1 tx=100.0/s err=0`. **Status: rate PASS, phase open** —
 measured `mean_pps 99.997`, `2001/2001` valid markers, but
 `max_gap_in_periods 2.58` and `interval_stdev_ms 1.509`, so the average rate is
-right and the phase is not. Full record: [`Verify.md`](Verify.md) test 1. Two
+right and the phase is not. Full record: [`docs_EN/verify.md`](docs_EN/verify.md) test 1. Two
 earlier attempts failed at the join step, not at the generator (F15); the run
 before that was blocked by a client firewall, not by firmware.
 
