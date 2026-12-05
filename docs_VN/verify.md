@@ -279,11 +279,66 @@ Hệ quả cho bàn đo là điều dễ gây bất ngờ: vì CSI rời RX dư�
 
 ### Bước tiếp theo
 
-Mục tiếp theo là lần chạy thu thập ở chế độ marker-free (`rt-wireless-sensing --marker-free`), giữ thiết bị ở `external`, không tự gửi marker, và phải ghi được khoảng 100 bản ghi/giây chỉ nhờ TX.
+Chạy chính ứng dụng thu thập ở chế độ marker-free để xác nhận toàn bộ pipeline từ đầu đến cuối. → **Bài kiểm thử 3.**
 
 ---
 
-## Bài kiểm thử 3 — TX và RX là hai bo mạch ESP32-C5 vật lý
+## Bài kiểm thử 3 — Thu thập end-to-end bằng `rt-wireless-sensing --marker-free`
+
+**Ngày:** 2026-12-04 · **Trạng thái: ĐẠT (PASS)** · **Phạm vi:** toàn bộ pipeline — firmware TX là nguồn phát lưu lượng duy nhất, RX chạy ESPectre nguyên bản, và ứng dụng thu thập `rt-wireless-sensing` ghi ra tệp và hiển thị.
+
+### Lệnh chạy
+
+```bash
+cd ~/Development/rt-wireless-sensing
+cargo run --release --bin collect -- \
+  --ip 192.168.4.2 --api-port 62587 \
+  --marker-free --duration 5s --pps 100
+```
+
+Giá trị mặc định của `--ip` là `10.178.22.9`, nên bắt buộc phải truyền. Địa chỉ của RX do DHCP của TX cấp và **không** ổn định giữa các lần chạy (thứ tự kết nối quyết định ai nhận `.2`), nên hãy quét `/health` trước — xem phần điều kiện tiên quyết của Bài kiểm thử 2.
+
+### Kết quả (từ `capture_v8_marker_free.bin`, 126 504 byte)
+
+| Chỉ số | Giá trị |
+|---|---|
+| Giải mã | 502 bản ghi, prefix 60 B + record 192 B, phần dư **0** |
+| `stream_sequence` | 1 … 502, **0 khoảng trống** |
+| Bộ đếm thiết bị | `raw_drop_total 0`, `raw_send_backpressure_total 0` |
+| Thời lượng | dải `device_ticks_us` là **5.010 s** so với khai báo `5.0 s` |
+| Tốc độ | **100.2 pps** đo được (`effective_pps 100.0005` trong trình xem) |
+| Độ lấp đầy slot | 491/500 được lấp, `extra_records 11` |
+| **Mất mát theo slot** | **1.8 %** — `loss_ratio 0.018`, `empty_slots 9`, tất cả `cause: generator_missed` |
+| Vô tuyến | ch 36, PHY vht, 20 MHz, 64 sóng mang phụ, RSSI −35 … −40 dBm (trung bình −37.4) |
+| Phiên | một session id duy nhất cho toàn bộ bản ghi |
+
+Phân loại đầy đủ 9 slot rỗng trên toàn cửa sổ: `device_drop 0`, `desktop_backpressure 0`, `air_loss 0`, `generator_missed 9`, `ambiguous 0`.
+
+### Cách đọc con số 1.8 %
+
+Đây là con số để trích dẫn, và nó **không** phải mất mát trên đường truyền:
+
+- **Không mất gói nào trên đường truyền.** Luồng V8 không có khoảng trống sequence nào, RX không mất bản ghi nào (`raw_drop_total 0`), và ứng dụng thu thập không gây backpressure. `device_drop`, `desktop_backpressure` và `air_loss` đều bằng 0.
+- **Toàn bộ 1.8 % là rung pha phía nguồn phát.** 9 slot rỗng là do bộ điều nhịp của TX thỉnh thoảng trôi qua ranh giới slot 10 ms: các cặp bản ghi lân cận đều cho `dropped_frames 0` và bộ đếm liên tục, đúng định nghĩa của `generator_missed`. Cùng bản ghi này còn có `extra_records 11` — những slot nhận hai bản ghi — nên tốc độ trung bình vẫn là 100.2 pps trong khi pha slot bị dao động.
+- Đây chính là **vấn đề pha điều nhịp** đã ghi ở Bài kiểm thử 1 (`interval_stdev_ms 1.509`, `max_gap_in_periods 2.58`), nay được đo từ phía RX với một ứng dụng tiêu thụ CSI thật. Nó thuộc về bộ điều nhịp của TX, không phải hành vi của RX, và không phải đường truyền.
+
+### Những gì bài kiểm thử này chứng minh được
+
+1. TX AP kích thích RX **không cần** ứng dụng thu thập trợ giúp: ở chế độ marker-free laptop không gửi gì cả, vậy mà bản ghi vẫn đầy đúng 100 pps theo cấu hình.
+2. Luồng V8 không mất mát từ đầu đến cuối — 502/502 bản ghi giải mã được, không khoảng trống, không thiết bị nào bỏ bản ghi, không backpressure.
+3. Bản ghi là một dataset thật và hoàn chỉnh: 5.01 s CSI VHT 20 MHz trên kênh 36 ở RSSI ≈ −37 dBm, và hiển thị được (xem `marker_free_csi_tx.html`).
+4. Giá trị `--pps 100` khai báo khớp với thực tế (`100.2` đo được), nên firmware TX và hợp đồng `csi_target_pps` thống nhất với nhau.
+
+### Những gì bài kiểm thử này **không** chứng minh được
+
+- **Không chứng minh độ ổn định dài hạn.** Chỉ 5 s; hiện tượng trôi (drift) và ảnh hưởng nhiệt cần một lần chạy dài hàng phút.
+- **Không phải kết quả về độ chính xác.** Độ lấp đầy và RSSI không phải chất lượng của bộ phát hiện.
+- **Không phải một bản sửa điều nhịp.** 1.8 % được giữ nguyên có chủ đích: nó được ghi thành một hạng mục còn mở, không làm tròn để xóa đi.
+- Chưa thử khi vắng laptop, và chưa thử khi có trạm thứ hai tranh băng thông.
+
+---
+
+## Bài kiểm thử 4 — TX và RX là hai bo mạch ESP32-C5 vật lý
 
 **Trạng thái: Đang chờ thực hiện (pending).** Cần có đủ cả hai bo mạch và phòng đo phù hợp.
 
@@ -318,3 +373,170 @@ Chứng minh liên kết CSI thực tế, với bo mạch RX chạy firmware ESP
 ### Rủi ro đã biết kế thừa từ Bài kiểm thử 1
 
 Độ trễ khoảng cách chu kỳ `2.58` được đo bằng card Wi-Fi có chế độ tiết kiệm điện (power-save) trên laptop. Card mạng máy tính bàn (desktop NIC) không rơi vào trạng thái ngủ (sleep), nên một phần độ biến thiên trễ (jitter) có thể sẽ không lặp lại trên RX. Cần đo trực tiếp tại phía RX trước khi kết luận lỗi nằm ở bộ điều nhịp (pacer).
+---
+
+## Bài kiểm thử 5 — Khởi tạo màn hình trạng thái SH1106 (nhánh `display-device`)
+
+**Ngày:** 2026-12-05 · **Trạng thái: PASS** · **Phạm vi:** dây I2C, driver panel,
+bộ đệm khung, phông chữ, và quy tắc "không có màn hình không phải lỗi chí mạng".
+**Không liên quan đến CSI.**
+
+Đây là bài kiểm thử trên bàn cho riêng module màn hình: chứng minh màn hình vẽ
+được và việc thiếu màn hình không làm máy phát ngừng chạy. Nó không nói gì về CSI.
+
+### Sơ đồ
+
+```
+ESP32-C5 (firmware TX, OLED trên IO8/IO9)  — không có RX, không có laptop vào AP
+```
+
+### Cấu hình
+
+| Tùy chọn | Giá trị |
+|---|---|
+| `CONFIG_CSI_TX_DISPLAY_ENABLE` | `y` |
+| `CONFIG_CSI_TX_DISPLAY_SELFTEST` | `y` cho bài dải trang, `n` cho khung khởi động |
+| `CONFIG_CSI_TX_DISPLAY_SDA` / `_SCL` | 8 / 9 |
+| `CONFIG_CSI_TX_DISPLAY_I2C_HZ` | 400000 |
+
+### Bước 1 — kiểm tra bus trước khi bật driver
+
+Nạp với `CONFIG_CSI_TX_DISPLAY_PROBE_ONLY=y`, `ENABLE=n`:
+
+```
+I (395) i2c_scan: scan 8..119 on SDA=8 SCL=9 at 400000 Hz: 1 responded
+I (396) i2c_scan:   0x3C  (7-bit) / 0x78 (8-bit)  <- SH1106 candidate
+I (397) main: I2C scan done: 1 device(s), SH1106 at 0x3C FOUND
+```
+
+### Bước 2 — khởi tạo driver, khung hình khởi động
+
+Nạp với `ENABLE=y`, `SELFTEST=n`:
+
+```
+I (485) display: sh1106 128x64 at 0x3c, SDA=8 SCL=9, 400000 Hz, 128x64
+I (512) display: hello frame rendered
+I (1484) tx_board: band=5g proto=0x34 bw=20MHz ch=36
+I (1489) tx_ap: SoftAP 'csi-tx-ap' ch36 auth=WPA2-PSK max_sta=3
+```
+
+### Bước 3 — bài tự kiểm tra dải trang, và lỗi nó phát hiện
+
+Với `SELFTEST=y`, khung khởi động thành tám dải có nhãn `P0`…`P7`, mỗi dải kèm một
+thanh có độ dài và vị trí bắt đầu riêng cho trang đó.
+
+| Module | Kết quả |
+|---|---|
+| Module A (gắn đầu tiên) | `P0` bị cắt ở mép trên, `P7` lấn ra ngoài mép dưới; khung khởi động mất dòng đầu và dòng cuối |
+| Module B (module thứ hai) | Đủ 8 dải, `P0` ở trên cùng, `P7` ở dưới cùng, các thanh dài dần đều |
+
+**Kết luận:** firmware đúng, vùng kính của module A thấp hơn 64 dòng. Đổi sang
+module thứ hai là cách nhanh nhất để xác nhận — dạng dải trang biến một nhận xét
+mơ hồ "thiếu mấy dòng chữ" thành kết luận về module chỉ trong một lần khởi động,
+không cần máy phân tích logic và không cần nạp lại giữa hai module.
+
+Bài tự kiểm tra được giữ lại trong firmware sau `CONFIG_CSI_TX_DISPLAY_SELFTEST`
+đúng vì mục đích này, và mặc định tắt.
+
+### Bước 4 — R18: thiếu màn hình không được làm máy phát ngừng chạy
+
+Rút USB, tháo 4 dây jumper của OLED, cắm USB lại để firmware dò một bus đang sống
+mà không có thiết bị nào trả lời:
+
+```
+W (382) display: display absent (no ack at 0x3c on SDA=8 SCL=9); running without a screen
+I (398) pp: pp rom version: 78a72e9d5
+I (398) net80211: net80211 rom version: 78a72e9d5
+I (400) wifi:wifi driver task: 408263d4, prio:23, stack:6656, core=0
+```
+
+Một cảnh báo, không crash, Wi-Fi vẫn khởi tạo tiếp. Lưu ý **không có** dòng
+`sh1106 ... at 0x3c` và không có dòng vẽ khung: phần khởi tạo được bỏ qua hoàn
+toàn, đúng như thiết kế.
+
+### Điều bài này chứng minh
+
+- Bus I2C và hai chân hoạt động ở 400 kHz trên breadboard.
+- Driver esp_lcd SH1106 với `column_offset = 2` định địa chỉ đúng vùng nhìn thấy
+  trên module tốt.
+- Phông 5×7 và bộ đệm khung theo trang hiển thị rõ ở 128×64.
+- Thiếu màn hình chỉ còn là một cảnh báo; AP vẫn khởi động (R18).
+
+### Điều bài này **không** chứng minh
+
+- Không nói gì về CSI, thông lượng, hay thiết bị nhận — tất cả nằm ở Bài 1–4.
+- Chưa có cơ chế làm mới 2 Hz; pha 1 chỉ vẽ một khung tĩnh.
+- Mới thử hai module. Module thứ ba có thể lại có vùng kính khác.
+
+### Phát hiện phụ, chưa sửa trong bài này
+
+Log khởi động báo `Detected size(4096k) larger than the size in the binary image
+header(2048k)`: board có 4 MB flash nhưng `sdkconfig` khai báo 2 MB, nên bảng phân
+vùng được tính cho chip nhỏ hơn. Vô hại khi image chỉ ~1 MB, nhưng cần sửa trước
+khi có thứ gì muốn dùng 2 MB phía trên.
+
+---
+
+## Bài kiểm thử 6 — Bố cục trạng thái trực tiếp (pha 2, nhánh `display-device`)
+
+**Ngày:** 2026-12-05 · **Trạng thái: PASS** · **Phạm vi:** khung trạng thái 2 Hz,
+ngữ nghĩa allowlist trên màn hình, và cập nhật từng phần. Kiểm thử trên bàn;
+không liên quan đến CSI.
+
+### Màn hình mong đợi
+
+```
+   WiFi Sensing TX      ← dòng 1, căn giữa
+      SPARC Lab          ← dòng 2, căn giữa
+5g 36 VHT 0x34 100/s     ← dòng 3, thông số radio đọc lại từ driver
+AP 192.168.4.3           ← dòng 4, địa chỉ của chính TX
+.4.3 RX                  ← dòng 5-8, mỗi thiết bị được phép một dòng
+```
+
+### Kết quả quan sát
+
+| Hạng mục | Kết quả |
+|---|---|
+| Tiêu đề dòng 1–2, căn giữa | ✅ hiển thị |
+| Dòng 3 `5g 36 VHT 0x34 100/s` | ✅ `proto=0x34` nghĩa là AX không lọt vào |
+| Dòng 4 địa chỉ của TX | ✅ `.4.3` — AP được cấp `.3`, không phải `.1` |
+| Dòng thiết bị nhận cho RX được phép | ✅ `.4.3 RX` |
+| Laptop vào AP nhưng **không** trong allowlist | ✅ **không có dòng** — đúng, xem dưới |
+| Cột RSSI | không có, theo quyết định |
+| Vòng lặp khởi động lại ở lần nạp đầu | `E BOD: Brownout detector was triggered` — do nguồn, không phải firmware |
+
+### Vì sao laptop không hiện, và vì sao đúng
+
+`tx_ap_get_targets()` chỉ trả về các thiết bị có MAC khớp allowlist; thiết bị
+không được phép không bao giờ vào `s_targets[]` nên không có dòng thuê để vẽ.
+Laptop vẫn kết nối và có địa chỉ, chỉ là nó không phải thiết bị nhận, nên màn
+hình không dành một dòng cho nó. Đó là hành vi đã thống nhất (`PLAN.md` §4) và
+giữ đủ bốn dòng cho các thiết bị nhận thật.
+
+Do đó một dòng có nghĩa là "thiết bị này đang được gửi marker", không phải "thiết
+bị này đang tính CSI". Thiết bị được phép nhưng không hoạt động vẫn hiện.
+
+### Vì sao không có RSSI
+
+Đã quyết định khi lên phạm vi pha 2: dòng thiết bị nhận chỉ có `IP RX`. RSSI là
+ứng viên duy nhất cho một trường thay đổi ở 2 Hz, và không cần thiết để trả lời
+"thiết bị này có đang được gửi marker không?". Thêm vào còn cần một truy vấn theo
+từng thiết bị mà firmware hiện không thực hiện.
+
+### Cập nhật từng phần
+
+`s_shadow` phản chiếu khung hình vừa đẩy; `fb_flush_changed()` so sánh từng trang
+128 byte và chỉ gửi trang khác biệt. Khi danh sách thiết bị nhận ổn định, mọi
+trang giống nhau sau lần vẽ đầu, nên bus I2C im lặng ở 2 Hz.
+
+### Lưu ý phần cứng trông giống lỗi firmware
+
+Lần nạp đầu sau khi flash bị lặp `rst:0x3` khoảng mỗi ~500 ms, không có backtrace
+và không có dòng `E (…)` nào từ module. Nguyên nhân là
+`E BOD: Brownout detector was triggered` trong `phy_init`: xung dòng của radio 5 GHz
+làm sụt nguồn USB yếu. Cùng image đó khởi động bình thường với nguồn khoẻ hơn.
+Triệu chứng cần nhớ: vòng lặp reset **không** kèm lỗi từ module nào.
+
+Ngoài ra: `app_init: Compile time:` giữ mốc thời gian của lần build cuối cùng biên
+dịch lại `main.c`, nên image pha 2 vẫn in mốc của pha 1. Đừng dùng nó để nhận diện
+image; hãy đọc ngược flash.

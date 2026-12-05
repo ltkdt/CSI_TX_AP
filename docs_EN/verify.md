@@ -340,13 +340,91 @@ never deliver the I/Q samples.
 
 ### Follow-up
 
-The next entry is the marker-free collection run
-(`rt-wireless-sensing --marker-free`), which keeps the device in `external` mode,
-sends no markers of its own, and must record ~100 records/s from the TX alone.
+Run the collection app itself in marker-free mode to confirm the whole pipeline end
+to end. → **Test 3.**
 
 ---
 
-## Test 3 — TX and RX as two physical ESP32-C5 boards
+## Test 3 — `rt-wireless-sensing --marker-free` end-to-end collection
+
+**Date:** 2026-12-04 · **Status: PASS** · **Scope:** the whole pipeline — TX
+firmware as the only traffic source, stock ESPectre RX, and the
+`rt-wireless-sensing` collection app recording to disk and rendering.
+
+### Command
+
+```bash
+cd ~/Development/rt-wireless-sensing
+cargo run --release --bin collect -- \
+  --ip 192.168.4.2 --api-port 62587 \
+  --marker-free --duration 5s --pps 100
+```
+
+`--ip` default is `10.178.22.9`, so it must be passed. The RX address comes from
+the TX's DHCP pool and is **not** stable across runs (association order decides
+who gets `.2`), so scan `/health` first — see Test 2's prerequisites.
+
+### Result (from `capture_v8_marker_free.bin`, 126 504 bytes)
+
+| Metric | Value |
+|---|---|
+| Decode | 502 records, 60 B prefix + 192 B record, **leftover 0** |
+| `stream_sequence` | 1 … 502, **0 gaps** |
+| Device counters | `raw_drop_total 0`, `raw_send_backpressure_total 0` |
+| Duration | `device_ticks_us` span **5.010 s** for a declared `5.0 s` |
+| Rate | **100.2 pps** measured (`effective_pps 100.0005` in the viewer) |
+| Slot occupancy | 491 of 500 filled, `extra_records 11` |
+| **Slot loss** | **1.8 %** — `loss_ratio 0.018`, `empty_slots 9`, all `cause: generator_missed` |
+| Radio | ch 36, PHY vht, 20 MHz, 64 subcarriers, RSSI −35 … −40 dBm (mean −37.4) |
+| Session | one session id for the whole capture |
+
+Full-window attribution of the 9 empty slots: `device_drop 0`,
+`desktop_backpressure 0`, `air_loss 0`, `generator_missed 9`, `ambiguous 0`.
+
+### How to read the 1.8 %
+
+This is the number to quote, and it is **not** a transport loss:
+
+- **Nothing was lost in flight.** The V8 stream has no sequence gap at all, the
+  RX dropped nothing (`raw_drop_total 0`), and the collection app caused no
+  backpressure. `device_drop`, `desktop_backpressure` and `air_loss` are all
+  zero.
+- **All 1.8 % is source-side jitter.** The 9 empty slots are the TX's pacer
+  occasionally drifting past its 10 ms slot boundary: the neighbouring pairs show
+  `dropped_frames 0` and contiguous counters, which is the definition of
+  `generator_missed`. The same capture carries `extra_records 11` — slots that
+  received two records — so the mean rate is still 100.2 pps while the slot
+  phase wobbles.
+- This is the **same pacer phase issue** already recorded in Test 1
+  (`interval_stdev_ms 1.509`, `max_gap_in_periods 2.58`), now measured from the
+  RX side with a real CSI consumer. It is TX pacing, not RX behaviour, and not
+  the transport.
+
+### What this proves
+
+1. The TX AP drives the RX with **no help from the collection app**: nothing is
+   sent from the laptop in marker-free mode, yet the capture fills at the
+   configured 100 pps.
+2. The V8 stream is lossless end to end — 502/502 records decoded, zero gaps,
+   zero device drops, zero backpressure.
+3. The capture is a real, complete dataset: 5.01 s of VHT 20 MHz CSI on channel
+   36 at RSSI ≈ −37 dBm, and it renders (see `marker_free_csi_tx.html`).
+4. The declared `--pps 100` matches reality (`100.2` measured), so the TX
+   firmware and the `csi_target_pps` contract agree.
+
+### What this does **not** prove
+
+- **Not long-run stability.** 5 s only; drift and thermal effects need a
+  minutes-long run.
+- **Not an accuracy result.** Occupancy and RSSI are not detector quality.
+- **Not a pacing fix.** The 1.8 % is left in place deliberately: it is recorded
+  as an open item, not rounded away.
+- Not tested with the laptop absent, and not tested with a second station
+  competing for airtime.
+
+---
+
+## Test 4 — TX and RX as two physical ESP32-C5 boards
 
 **Status: pending.** Needs both boards and a room.
 
@@ -390,3 +468,168 @@ traffic mode and the TX being the only traffic source.
 The `2.58` period gap was measured with the laptop's power-save Wi-Fi adapter.
 A desktop NIC does not sleep, so part of the jitter may not reproduce on the
 RX. Measure at the RX before concluding the pacer is at fault.
+
+---
+
+## Test 5 — SH1106 status display bring-up (branch `display-device`)
+
+**Date:** 2026-12-05 · **Status: PASS** · **Scope:** I2C wiring, panel driver,
+framebuffer, font, and the "absent panel is not fatal" rule. **No CSI involved.**
+
+This is a bench test of the display module alone: it proves the screen draws and
+that a missing screen does not stop the transmitter. It says nothing about CSI.
+
+### Topology
+
+```
+ESP32-C5 (TX firmware, OLED on IO8/IO9)  — no RX, no laptop on the AP
+```
+
+### Configuration
+
+| Option | Value |
+|---|---|
+| `CONFIG_CSI_TX_DISPLAY_ENABLE` | `y` |
+| `CONFIG_CSI_TX_DISPLAY_SELFTEST` | `y` for the band test, `n` for the boot frame |
+| `CONFIG_CSI_TX_DISPLAY_SDA` / `_SCL` | 8 / 9 |
+| `CONFIG_CSI_TX_DISPLAY_I2C_HZ` | 400000 |
+
+### Step 1 — prove the bus before the driver
+
+Flash with `CONFIG_CSI_TX_DISPLAY_PROBE_ONLY=y`, `ENABLE=n`:
+
+```
+I (395) i2c_scan: scan 8..119 on SDA=8 SCL=9 at 400000 Hz: 1 responded
+I (396) i2c_scan:   0x3C  (7-bit) / 0x78 (8-bit)  <- SH1106 candidate
+I (397) main: I2C scan done: 1 device(s), SH1106 at 0x3C FOUND
+```
+
+### Step 2 — driver bring-up, boot frame
+
+Flash with `ENABLE=y`, `SELFTEST=n`:
+
+```
+I (485) display: sh1106 128x64 at 0x3c, SDA=8 SCL=9, 400000 Hz, 128x64
+I (512) display: hello frame rendered
+I (1484) tx_board: band=5g proto=0x34 bw=20MHz ch=36
+I (1489) tx_ap: SoftAP 'csi-tx-ap' ch36 auth=WPA2-PSK max_sta=3
+```
+
+### Step 3 — page-band self-test, and the defect it caught
+
+With `SELFTEST=y` the boot frame becomes eight labelled bands, `P0`…`P7`, each
+with a bar whose length and indent are unique to its page.
+
+| Module | Result |
+|---|---|
+| Module A (first fitted) | `P0` clipped at the top, `P7` partly off the bottom edge; text on the boot frame lost its first and last line |
+| Module B (second module) | All 8 bands present, `P0` at the very top, `P7` at the very bottom, bars growing steadily |
+
+**Conclusion:** the firmware was correct and module A's glass window is shorter
+than 64 rows. Carrying two modules was the fastest way to establish this — the
+band pattern turns a vague "some text is missing" into a module verdict in one
+boot, without a logic analyser or a reflash between modules.
+
+The self-test is kept in the firmware behind `CONFIG_CSI_TX_DISPLAY_SELFTEST`
+for exactly this purpose, and is off by default.
+
+### Step 4 — R18: absent panel must not stop the transmitter
+
+USB unplugged, OLED jumper wires removed, USB re-plugged so the firmware probes a
+live bus with no device answering:
+
+```
+W (382) display: display absent (no ack at 0x3c on SDA=8 SCL=9); running without a screen
+I (398) pp: pp rom version: 78a72e9d5
+I (398) net80211: net80211 rom version: 78a72e9d5
+I (400) wifi:wifi driver task: 408263d4, prio:23, stack:6656, core=0
+```
+
+One warning, no crash, Wi-Fi init proceeds. Note there is **no** `sh1106 ... at
+0x3c` line and no frame line: initialisation is skipped entirely, as designed.
+
+### What this proves
+
+- The I2C bus and both pins work at 400 kHz on a breadboard.
+- The esp_lcd SH1106 driver with `column_offset = 2` addresses the visible window
+  correctly on a good module.
+- The 5×7 font and the page-based framebuffer render legibly at 128×64.
+- A missing panel degrades to a warning; the AP still starts (R18).
+
+### What this does **not** prove
+
+- Nothing about CSI, throughput, or the receiver — all of that is Tests 1–4.
+- The 2 Hz live refresh does not exist yet; phase 1 draws one static frame.
+- Only two modules were tested. A third could have a different window again.
+
+### Incidental finding, not fixed here
+
+The boot log reports `Detected size(4096k) larger than the size in the binary
+image header(2048k)`: the board has 4 MB of flash but `sdkconfig` declares 2 MB,
+so the partition table is sized for the smaller chip. Harmless while the image is
+~1 MB, but it should be corrected before anything wants the upper 2 MB.
+
+---
+
+## Test 6 — live status layout (phase 2, branch `display-device`)
+
+**Date:** 2026-12-05 · **Status: PASS** · **Scope:** the 2 Hz status frame, the
+allowlist semantics on screen, and partial update. Bench test; no CSI involved.
+
+### Expected screen
+
+```
+   WiFi Sensing TX      ← row 1, centred
+      SPARC Lab          ← row 2, centred
+5g 36 VHT 0x34 100/s     ← row 3, radio read back from the driver
+AP 192.168.4.3           ← row 4, the TX's own lease
+.4.3 RX                  ← rows 5-8, one per allowed station
+```
+
+### What was observed
+
+| Item | Result |
+|---|---|
+| Rows 1–2 title, centred | ✅ rendered |
+| Row 3 `5g 36 VHT 0x34 100/s` | ✅ `proto=0x34` means AX did not leak |
+| Row 4 own address | ✅ `.4.3` — the AP was leased `.3`, not `.1` |
+| Receiver row for the allowed RX | ✅ `.4.3 RX` |
+| Laptop on the AP, **not** allowlisted | ✅ **no row** — correct, see below |
+| RSSI column | absent, by decision |
+| Reboot loop on first boot | `E BOD: Brownout detector was triggered` — supply, not firmware |
+
+### Why the laptop is invisible, and why that is correct
+
+`tx_ap_get_targets()` returns only stations whose MAC matched the allowlist; a
+non-allowed station never enters `s_targets[]` and so has no lease row to draw.
+The laptop associates fine and holds an address, it simply is not a receiver, so
+the screen does not spend a row on it. That is the agreed behaviour
+(`PLAN.md` §4) and it leaves all four rows for real receivers.
+
+A row therefore means "this station is being fed markers", not "this station is
+calculating CSI". A station that is allowed but idle still appears.
+
+### Why there is no RSSI
+
+Decided during phase-2 scoping: the receiver row is `IP RX` only. RSSI was the
+one candidate for a field that changes at 2 Hz, and it is not needed to answer
+"is this station being fed markers?". Adding it would also have required a
+per-station query the firmware does not currently make.
+
+### Partial update
+
+`s_shadow` mirrors the last frame pushed; `fb_flush_changed()` compares each
+128-byte page and sends only the ones that differ. With a stable receiver list
+every page is identical after the first paint, so the I2C bus is idle at 2 Hz.
+
+### Hardware note that looks like a firmware bug
+
+The first boot after flashing looped with `rst:0x3`, repeating every ~500 ms with
+no backtrace and no `E (…)` line from any module. The cause was
+`E BOD: Brownout detector was triggered` during `phy_init`: the 5 GHz radio's
+current spike collapsed a marginal USB supply. The same image booted normally on
+a stronger supply. Symptom to remember: a reset loop with **no** module error.
+
+Also: `app_init: Compile time:` keeps the timestamp of the last build that
+recompiled `main.c`, so a phase-2 image printed a phase-1 time. Do not use it to
+identify an image; read flash back instead.

@@ -376,3 +376,84 @@ Remaining for P2's measurement: the laptop has to join `csi-tx-ap`
 (`changeme123`) so `CSI_TX_TARGET_MACS=c0:35:32:0c:80:c7` resolves to a lease,
 then `python3 tools/udp_marker_count.py --bind 0.0.0.0 --expect-pps 100
 --duration 30`. Pass = `mean_pps` within ±5 % and `max_gap_in_periods ≈ 1`.
+
+**2026-12-04 — display feature scoped (`display-device` branch).** `PLAN.md`
+rewritten as revision 4: everything already implemented (SoftAP, 5 GHz band
+branch, marker generator, the four modules, tests 1–3) is dropped from the plan
+and lives in `docs_EN/verify.md` / `docs_VN/verify.md` instead. The plan now
+carries only the unimplemented status-display module, and states the branch
+policy: `master` stays frozen, all display work goes on `display-device`, and
+`CONFIG_CSI_TX_DISPLAY_ENABLE` defaults to `n` so the branch still behaves like
+`master`.
+
+**Display hardware — facts to not re-derive:**
+
+| Fact | Value |
+|---|---|
+| I²C address | **`0x78`** (7-bit form `0x3C`) |
+| Controller | **SH1106**, 128×64 — *not* SSD1306 |
+| Library | [`mkfrey/u8g2-hal-esp-idf`](https://github.com/mkfrey/u8g2-hal-esp-idf) |
+| Constructor family | `u8g2_..._sh1106_...` (an `_ssd1306_` constructor renders shifted/blank rows on this panel) |
+| Candidate pins | `SDA=IO8`, `SCL=IO9` (fallback `IO5`/`IO6`) |
+| Avoid | `IO0` (strapping/BOOT), `IO10`/`IO11` (UART TXD/RXD), `IO23`/`IO24` (flash/RGB), `IO28` (BOOT button) |
+
+Timing consequence recorded in the plan: an SH1106 full frame is ~1 KiB over
+I²C, so a 400 kHz write costs tens of milliseconds — the render task must never
+run inside the generator task, and Test 3's 1.8 % slot loss is the number that
+moves if it does.
+
+**2026-12-04 (cont.) — Q7–Q10 closed in `PLAN.md` rev 5.** Display phase split
+agreed as three gates: **(1) hello world**, **(2) real info**, **(3) cost
+measurement** (re-run test 3 with the screen on/off; the 1.8 % slot loss must not
+move).
+
+Library facts verified by cloning `mkfrey/u8g2-hal-esp-idf` — these are the ones
+that would cause hours of confusion:
+
+| Fact | Where |
+|---|---|
+| **The library creates its own I²C bus** on `I2C_NUM_1`; no API accepts an existing handle | `src/u8g2_esp32_hal.c:146-173` |
+| **Clock hard-coded to 50 kHz** (not 400 kHz) | `include/u8g2_esp32_hal.h:35` |
+| V2 driver (`i2c_new_master_bus`) is automatic on IDF ≥ 5.2 | `include/u8g2_esp32_hal.h:15` |
+| Address must be **pre-shifted**: `u8x8_SetI2CAddress(&u8g2.u8x8, 0x78)` for 7-bit `0x3C` | `README.md` |
+| TX buffer is a **100-byte static array**; oversize logs an error and still overflows | `src/u8g2_esp32_hal.c:16-18,200-213` |
+| `i2c_master_transmit` wrapped in **`ESP_ERROR_CHECK`** → missing panel **aborts** | `src/u8g2_esp32_hal.c:243` |
+| Not in the component registry → vendor as a **submodule under `components/`** | `README.md` install steps |
+
+So the module must probe `0x78` before handing control to u8g2 (else a board
+without the screen fails to boot), and partial update is mandatory, not an
+optimization: a full 1 KiB frame at 50 kHz is ~200 ms = 20 target periods.
+
+Also settled: **the C5 has no second HP core.** The LP core runs only while the
+HP core sleeps — no FreeRTOS, no heap, no `i2c_master` driver — so "run the
+display on the other core" is not implementable (R17). 2 Hz is justified not by
+"it is slow" but because 8 of 9 rows are boot constants; see `PLAN.md` §5.1.
+
+## 8. Display bring-up results (branch `display-device`, 2026-12-05)
+
+Phase 1 is done and verified on hardware; the full log is `docs_EN/verify.md`
+Test 5. Facts worth keeping so they are not rediscovered:
+
+| Fact | Detail |
+|---|---|
+| Panel | SH1106 128×64 at 7-bit `0x3C` / 8-bit `0x78`, SDA=IO8, SCL=IO9, 400 kHz |
+| Driver | `esp-idf-lib/sh1106` `^1.0.0` from the registry, used unpatched (`column_offset = 2`) |
+| Bus | Created by us on `I2C_NUM_0` — the C5 has **one** HP I2C controller |
+| Font | 70 glyphs / 350 bytes; bit 7 of every column always clear |
+| Absent panel | One `W (...) display: display absent` line, then radio starts normally (R18) |
+
+**Two modules do not behave the same.** Module A clips controller pages 0 and 7:
+on the hello frame its first and last text lines disappear, and the band self-test
+shows `P0` cut at the top and `P7` half off the bottom. Module B shows all eight
+bands correctly. The firmware is not at fault — the conclusion came from swapping
+modules with **no reflash**, since `display_init()` runs on every boot.
+
+**Consequence for future debugging:** if text is missing only at the extreme top
+or bottom, suspect the module's glass window before the code. The page-band
+self-test (`CONFIG_CSI_TX_DISPLAY_SELFTEST=y`) settles it in one boot.
+
+**Known sdkconfig defect, not yet fixed:** the board reports 4 MB of flash
+(`Detected size(4096k)`) but `sdkconfig` declares 2 MB, so the boot log warns that
+the image header is smaller than the chip and the partition table is sized for the
+smaller device. Harmless while the image is ~1 MB; fix before using the upper
+2 MB.

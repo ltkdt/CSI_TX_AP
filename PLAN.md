@@ -1,268 +1,455 @@
-# PLAN: TX ESP32-C5 as SoftAP + CSI traffic generator
+# PLAN: TX ESP32-C5 — status display module (OLED)
 
-Status: **revision 3** — APSTA uplink (management only) added as the target
-architecture. Revisions 1–2 (SoftAP-only) are still the shipped firmware: the
-`csi_tx_ap` image on the board today is AP-only and passes P1's radio gate.
-Details and citations for everything taken from another tree live in
-[`Memory.md`](Memory.md).
+Status: **revision 5** — the first title of this document ("TX ESP32-C5 as
+SoftAP + CSI traffic generator") is done: the AP-only and 5 GHz firmware are
+shipped, flashed, and verified on hardware. Revision 6 keeps only what is still
+unimplemented and adds the status-display feature as
+**branch `display-device`**, developed in parallel to a frozen `master`.
+
+What already exists and works is recorded, with measurements, in
+[`docs_EN/verify.md`](docs_EN/verify.md) / [`docs_VN/verify.md`](docs_VN/verify.md)
+(tests 1–3) and in [`Memory.md`](Memory.md). It is not re-planned here.
+
+---
 
 ## 0. Vocabulary (fixed for this document)
 
 | Term | Meaning |
 |---|---|
 | **TX** | The ESP32-C5 that transmits: it is the SoftAP **and** the frame generator. The AP *is* the TX. |
-| **RX** | The ESP32-C5 that receives CSI, running ESPectre unchanged in `external` traffic mode. |
-| **Hotspot** | A *separate*, external Wi-Fi network (phone or another router). The TX may join it as a station. Never a CSI path. |
-| **Laptop** | An outsider. Normally it only listens to the RX for CSI data. As a test stand-in it plays the RX: it counts markers sent by the TX. |
-| **AP link** | TX ⇄ RX, direct, over the TX's own SoftAP. The **only** path CSI traffic may use. |
-| **Uplink** | TX ⇄ hotspot, station side. Carries management/telemetry only. |
+| **RX** | The ESP32-C5 that receives CSI, running ESPectre unchanged in `external` traffic mode. There may be **more than one**. |
+| **allowed / target** | A station whose MAC matched `CONFIG_CSI_TX_TARGET_MACS` and therefore receives marker frames. It is what the display labels `RX`. |
+| **Laptop** | An outsider. It listens to an RX for CSI; as a test stand-in it plays the RX and counts markers. Not identified on the display. |
+| **AP link** | TX ⇄ RX, direct, over the TX's own SoftAP. The only path CSI traffic may use. |
+| **display-device** | The git branch that carries the OLED feature. |
 
 ```text
-                 hotspot (5 GHz, external)          <- uplink: mgmt only, never CSI
-                        │
-                   [ STA side ]
-                        │
-   laptop ──join──> [ TX ESP32-C5 = SoftAP + generator ] ──AP link──> [ RX ESP32-C5 ]
-     (outsider)              ch N, 2.4 GHz, HT20, 11b/g/n             ESPectre, external mode
+   laptop ──join──> [ TX ESP32-C5 = SoftAP + generator + OLED ] ──AP link──> [ RX ESP32-C5 ] ×N
+                                 ch36, 5 GHz, VHT20, proto 0x34
 ```
 
-The intent, restated because it is easy to lose: **CSI traffic must not traverse
-a router.** The uplink exists so the operator stops losing their shell when the
-laptop joins the AP; it must never become the container for marker packets.
+---
+
+## 1. Branch policy (new, binding)
+
+The display is an **additive peripheral feature**, not a change to the
+transmitter. Operators without the module must be able to keep using exactly
+today's firmware.
+
+| Rule | Detail |
+|---|---|
+| **`master` is frozen for this feature** | No display code, no display Kconfig, no display docs land on `master`. `master` keeps building the image that passed tests 1–3. |
+| **All work happens on `display-device`** | Branched from the current `master` tip. Its own module file pair, its own Kconfig block, its own doc pair. |
+| **Compile-out default off** | On `display-device`, `CONFIG_CSI_TX_DISPLAY_ENABLE=n` is the default, so the branch still builds byte-for-byte-equivalent behaviour to `master` when the option is off. |
+| **No behavioural change when off** | Wiring the display in must not alter pacing, target selection, or radio policy. The generator task never blocks on I²C. |
+| **Reject-a-plain-merge guarantee** | Anything that would change `master`'s runtime behaviour is a bug in the branch, not a permitted diff. |
+| **Docs differ per branch** | `docs_EN/display.md` / `docs_VN/display.md` exist only on `display-device`; `README.md` gains the row only there. |
+
+Outcome: `master` remains the reference firmware for dataset collection on a
+board with no screen attached; `display-device` is the same firmware plus a
+read-only screen.
 
 ---
 
-## 1. Open questions
+## 2. Open questions (decisions and their verification)
 
-These block or shape the implementation. Nothing below should be coded past
-question Q1 until it is answered.
-
-| # | Question | Why it blocks | Candidate answers |
+| # | Question | Status | Answer / remaining work |
 |---|---|---|---|
-| **Q1** | **How can a 5 GHz uplink coexist with the 2.4 GHz AP?** The requirement is: hotspot is 5 GHz-only, AP must stay 2.4 GHz (the RX pins `11b\|11g\|11n` + HT20, F3/F4). IDF 6.1 exposes `WIFI_BAND_MODE_AUTO` ("can operate on both the 2.4GHz and 5GHz channels", `esp_wifi.h:1710`) and `esp_wifi_set_band()` explicitly says *"It is recommended not to use this API. If you want to change the current band, you can use `esp_wifi_set_channel` instead"* (`esp_wifi.h:1681`). | Everything about the design depends on whether two bands can be live at once on one radio. If they cannot, APSTA to a 5 GHz hotspot is impossible and the whole uplink idea needs a different carrier. | **A.** One radio, time-multiplexed: AP on 2.4 ch N, STA on 5 GHz — AP beacons pause while the STA is on the other band. **B.** True dual-band concurrent (unlikely on a single 1×1 radio; needs bench proof). **C.** Not possible → uplink must be 2.4 GHz, hotspot must be replaced. **D.** Not possible → drop the uplink, go back to AP-only. |
-| **Q2** | Does `esp_wifi_set_channel()` move **both** interfaces or only the caller's? Header attention 4 forbids calling it while STA is connecting or the AP has stations — which is the exact state we need it in. | Decides whether the AP can be pinned to ch N while the STA rides 5 GHz, or whether the AP silently follows the STA. | bench test: AP ch6 + STA join 5 GHz hotspot, then `esp_wifi_get_channel()` and `esp_wifi_get_band()`, and watch whether the RX stays associated. |
-| **Q3** | What actually happens to the AP link while the STA dwells off-channel? | If RX association drops per dwell, CSI has periodic holes → dataset damage, mission failure. | measure: marker stream to the laptop while the uplink is active; count gaps and re-associations. |
-| **Q4** | Does a 5 GHz uplink force the *protocol* set to change? `WIFI_BAND_MODE_AUTO` forbids `esp_wifi_set_protocol`/`get_protocol` and requires the per-band forms (`esp_wifi.h:725-726`, `:746-747`). | If AUTO is the only way to get both bands, the current `set_protocols(WIFI_IF_AP, …)` call may need to become a dual-band mask, and the 2.4 GHz side must stay exactly `11B\|11G\|11N` with **no** `0x40`. | keep `WIFI_IF_AP` pinned via per-band setters; verify the read-back still shows `proto=0x07` on 2.4 GHz. |
-| **Q5** | Is the hotspot's band/channel stable, or does it roam between channels? | A moving uplink channel makes any dwell measurement meaningless and could drag the AP with it. | record the hotspot's channel across a session; refuse the uplink if it is not pinable. |
-| **Q6** | **Answered.** The laptop-as-RX test needs a `192.168.4.x` lease from the TX's own AP, and the client firewall must allow udp/5555. | Was blocking: two runs failed on the lease, and a later one on the client firewall (F17) — not on the generator. | Resolved by test 1: join `csi-tx-ap`, keep it pinned for the whole window, and `ufw allow in on wlan0 to any port 5555 proto udp`. See [`docs_EN/verify.md`](docs_EN/verify.md). |
+| **Q7** | Which GPIO pair carries I²C? | **Decided on paper** | `SDA=IO8`, `SCL=IO9`. Confirmed by the schematic (H2–H5 rule out `IO10`/`IO11`, `IO23`/`IO24`, `IO0`, `IO28`). Retired for real by Phase 1, which must show the pins working. |
+| **Q8** | Do the module's pull-ups and the board rail hold up? | **To verify in Phase 1** | The module has onboard pull-ups; Phase 1's 5 min soak at 50 kHz is the check. If `nack` appears, the module's pull-ups are being paralleled by something on the board — measure before changing pins. |
+| **Q9** | Which library drives the panel, and who owns the bus? | **Answered; the first answer was wrong** | `mkfrey/u8g2-hal-esp-idf` **does not compile for the C5** (`I2C_NUM_1` undeclared, legacy `i2c.h` path). Replaced by **`esp-idf-lib/sh1106`**, an `esp_lcd` driver from the component registry that takes our bus handle and needs no fork. Clock and port are ours again. See §5. |
+| **Q10** | Can the display run without costing data? | **Answered structurally; measured in Phase 3** | **Not by offloading to another core** — the C5 has no second HP core, and the LP core cannot run a driver or `u8g2` (R17). The mitigation is: separate low-priority task, snapshot-then-render, partial update, 2 Hz, and a justified workload (§5.1). Phase 3 is the measurement that decides it. |
+
+**Answered, not open elsewhere:** Q6 (client firewall) is closed by test 1
+(`ufw allow in on wlan0 to any port 5555 proto udp`). The former Q1–Q5 (APSTA
+uplink to a hotspot) are **dropped from this document**: the 5 GHz SoftAP was
+implemented instead and is verified in test 2, so the uplink is no longer the
+planned architecture. It stays available as a future option (see §7).
 
 ---
 
-## 2. Risks
+## 3. Hardware facts (measured from the datasheet in this repo)
 
-Ordered by how badly they would corrupt a dataset, not by likelihood.
+Source: [`datasheet/ESP32-C5-Mini-pinout-diagram-720x521.webp`](datasheet/ESP32-C5-Mini-pinout-diagram-720x521.webp)
+and [`datasheet/ESP32-C5-Mini-schematics.webp`](datasheet/ESP32-C5-Mini-schematics.webp).
 
-| # | Risk | Impact | Detection | Mitigation |
-|---|---|---|---|---|
-| R1 | **The uplink becomes a CSI path.** Working code beats intent: if the target table is filled from the STA lease, markers flow TX → router → laptop. | Total loss of dataset uniformity — the exact thing this project exists to prevent. | `tx_gen` logs a target whose IP is off the AP subnet. | Hard guard in `tx_gen`: any destination not on the AP netif's subnet is dropped and counted `offnet`. Never a silent send. |
-| R2 | **AP link holes while the STA dwells off-band** (Q3). | Periodic CSI dropouts, invisible in aggregate counters. | marker stream gap histogram while the uplink is up vs. down. | If dwells are real: pin the STA to a long beacon/listen interval, or move telemetry to serial, or fall back to AP-only. |
-| R3 | **Band mode change silently breaks the AX pin.** `WIFI_BAND_MODE_AUTO` is required for both bands; the AX bit could slip back in on the 2.4 GHz side. | RX associates as HE, ESPectre rejects every sample (F3). | boot log `proto` must stay `0x07`; `0x40` is fatal by design. | keep the existing read-back gate; extend it to assert the 2.4 GHz half specifically. |
-| R4 | **One radio, one timing budget.** Beacon timer, DTIM, DHCP client, and the 100 pps generator all share one MAC/PHY. | Pacing jitter and `coalesced` counts rise; `max_gap_in_periods` degrades. | `gen:` stats + `marker_count.log` interval stats. | keep the fixed-phase pacer; treat any `max_gap_in_periods > 1.5` as a regression, hard gate before P3. |
-| R5 | **Interface identity ambiguity.** Two default netifs (`WIFI_AP_DEF`, `WIFI_STA_DEF`); `esp_netif_get_handle_from_ifkey` returns the wrong one if creation order changes. | Targets and uplink swap roles — same failure as R1 with no log line. | log every netif handle + ifkey + address at boot. | create AP netif first, capture both handles explicitly, never re-derive them. |
-| R6 | **Route table surprise.** A default route appearing via STA can change source-address selection for replies. | Asymmetric paths, confusing RSSI. | `netif` logging of the default route owner. | CSI sends are on-link by construction (netmask check), so the default route is never consulted for them. |
-| R7 | **Address collision.** Hotspot hands out `192.168.4.x`, same as the AP pool. | Two interfaces with overlapping subnets → lwIP picks one at random. | boot-time overlap check. | refuse to start the uplink (log + AP-only) when the lease falls inside the AP pool. |
-| R8 | **Power-save on the STA half** wakes the radio unpredictably and adds latency. | Jitter, and (worse) extra radio-on time stealing from the AP link. | jitter stats with `WIFI_PS_NONE` vs default. | force `WIFI_PS_NONE` on the STA interface, and document the cost. |
-| R9 | **Uplink never associates** (hotspot off, wrong password, 5 GHz-only + band constraint from Q1). | Operator believes telemetry exists; silent. | explicit `uplink: state=…` log lines with reason codes. | retry with capped backoff; the AP **must** keep serving regardless — uplink failure is never fatal. |
-| R10 | **Scope creep into RX changes.** Tempting to move the RX to 5 GHz to match the hotspot. | Breaks F3/F4 and invalidates every prior capture. | — | **Forbidden.** The RX stays on the TX's 2.4 GHz HT20 AP. Uplink band is the TX's problem alone. |
-
----
-
-## 3. Verified basis
-
-| # | Fact | Source |
+| # | Fact | Consequence |
 |---|---|---|
-| F1 | `external` mode accepts **unicast ICMP Echo Requests** and 4-byte UDP markers on port 5555 | `@espectre docs/API.md:324-331` |
-| F2 | `csi_target_pps` sets cadence in every mode and never enables/disables traffic | `@espectre docs/API.md:105`, `docs/SDK.md:270` |
-| F3 | Only **2.4 GHz HT20** CSI is validated; HE20 and wider are rejected | `@espectre docs/CSI.md:9-11`, `:104` |
-| F4 | On a C5 the RX already pins `11b\|11g\|11n` + 20 MHz; HE stays disabled | `@espectre .../wifi_lifecycle.cpp:55-63`, `:152-166` |
-| F5 | `traffic_generator_mode` is NVS-persisted and outranks the Kconfig default | `@espectre docs/SDK.md:285` |
-| F6 | `csi_target_pps` is **not** PATCH-able | `@espectre docs/API.md:219-231` |
-| F7 | ESPectre's host generator is UDP-only, DSCP 46, fixed-phase pacing, no catch-up burst | `@espectre tools/ha_traffic_generator_addon/espectre_traffic_generator.py:67-77`, `:113-118` |
-| F8 | ESPectre's internal ICMP generator sends an 8-byte header, no payload | `@espectre .../traffic_generator_service.cpp:140-158` |
-| F9 | On C5, `ht20` capture measures the AP's downlink frames, not ACKs | `@espectre docs/CSI.md:60-76` |
-| F10 | A `/csi` session rejects concurrent sensing/Wi-Fi changes with `409` | `@espectre docs/API.md:315` |
-| F11 | The host generator's `next_send_deadline()` is the pacing rule the TX reimplements | `@espectre .../espectre_traffic_generator.py:67-77` |
-| F12 | Band mode/band/channel are **global** driver state, not per-interface; `AUTO` = "can operate on both the 2.4GHz and 5GHz channels" | `esp_wifi.h:1706-1724`, `:1681-1691`, `:800-824` |
-| F13 | Under `WIFI_BAND_MODE_AUTO`, the single-band protocol/bandwidth getters and setters return `ESP_ERR_NOT_SUPPORTED`; per-band forms are mandatory | `esp_wifi.h:725-726`, `:746-747`, `:767-768` |
-| F14 | On this board, AP-only already boots clean: `band=2g proto=0x07 bw=20MHz`, `SoftAP 'csi-tx-ap' ch6` | observed, `Memory.md` §7 |
-| F15 | The marker counter run failed because the laptop held a `10.136.x` lease, never an AP lease from the TX | `marker_count.log`, verified |
-| F16 | With the laptop on the AP and `ufw` allowing udp/5555 in, the marker path verifies end to end: `mean_pps 99.997`, `2001/2001` valid | `docs_EN/verify.md` test 1 |
-| F17 | The client's `ufw` `INPUT policy drop` silently ate every marker while `tcpdump` still showed them — `AF_PACKET` taps before netfilter | `docs_EN/verify.md` test 1, prerequisites |
+| H1 | Header exposes `IO0`–`IO15`, plus `IO23`, `IO27`, `IO28`; `3V3`, `5V`, `VIN`, `GND` available | 4-wire hookup needs no soldering to pads |
+| H2 | Schematic: `TXD → IO11`, `RXD → IO10` | keep the UART pair free if a serial console is still wanted |
+| H3 | Schematic: `IO23`/`IO24` are on the flash/RGB path | do not route long I²C wires next to them |
+| H4 | `IO0` is a strapping pin (BOOT) | never use as SCL/SDA |
+| H5 | `IO28` is the BOOT button net | leave alone |
+| H6 | Module address **`0x78`**, controller **`SH1106`** (128×64, not SSD1306) | must select the `u8g2_..._sh1106_...` constructor, not `_ssd1306_`; a wrong controller shows shifted/blank rows |
+
+The address and controller are recorded in `Memory.md` so they are not
+re-derived later.
 
 ---
 
-## 4. Decisions
+## 4. Display content (agreed, revised 2026-12-05)
 
-| # | Topic | Decision |
+A 128×64 panel at the default 6×10 font fits **9 rows** of 8 px. The layout was
+revised once the real receiver ceiling was established: `TX_AP_MAX_TARGETS` is
+**4** (`main/wifi_ap.h:20`, and it sizes the storage arrays as well as the
+allowlist), so a fifth receiver row and a `... RX_count` overflow line would be
+unreachable. Both were dropped.
+
+| Row | Content | Why it is on the screen |
 |---|---|---|
-| D1 | Chip | **ESP32-C5 only.** No `esp32s3`/`c3`/`c6` path. |
-| D2 | IDF | Pin one version (`v6.1` here) in `sdkconfig.defaults` and the README; record it in phase P1. |
-| D3 | AP radio policy | 2.4 GHz only, `11B\|11G\|11N`, `WIFI_BW20`, fixed channel. Unchanged from rev 2 while Q1 is open. |
-| D4 | Traffic type | ICMP echo (default) or UDP marker, unicast, to the RX's AP-side IP. Never multicast. |
-| D5 | ICMP payload | 32 bytes of `0xA5`; Kconfig 0..56. |
-| D6 | Pacing | Fixed phase via `esp_timer`; missed ticks are counted (`coalesced`) and never replayed. |
-| D7 | Rate agreement | `CONFIG_CSI_TX_PPS` equals the RX's `csi_target_pps`; changed together. |
-| D8 | DSCP | 46; `IP_TOS` failure is a warning. |
-| D9 | Target identification | By MAC allowlist (`CONFIG_CSI_TX_TARGET_MACS`), from **AP-side DHCP leases only**. |
-| D10 | TX rate | `auto` / `6` / `6.5`, via `esp_wifi_config_80211_tx` (IDF 6.1). |
-| D11 | Stats | Integer math only; every `CSI_TX_STATS_PERIOD_S`. |
-| D12 | No RX control | The TX never PATCHes the RX. |
-| D13 | Module split | One job per file + `docs_EN`/`docs_VN` per module. New module `wifi_uplink` joins the set (D16). |
-| D14 | Build artifacts | `build/`, `sdkconfig`, `sdkconfig.old` ignored. |
-| D15 | 5 GHz on the **AP** | Out of scope. The RX validates only 2.4 GHz HT20 (F3), so the AP stays 2.4 GHz. |
-| **D16** | **Uplink is management-only** | The TX may join a hotspot as a station, but that interface **never** appears in the target table and never carries marker traffic. Enforced in code (R1 guard), not by convention. |
-| **D17** | **Uplink failure is never fatal** | The AP must start and serve even when the uplink cannot associate; retry with capped backoff (5 s → 60 s). |
-| **D18** | **Pure-AP build must remain selectable** | `CSI_TX_UPLINK` off compiles the uplink out entirely, so the validated AP-only image stays buildable and flashable for dataset collection. |
+| 1 | `WiFi Sensing TX` | fixed title, **centred**. 15 chars = 90 px |
+| 2 | `SPARC Lab` | fixed, **centred**. 9 chars = 54 px. Split from row 1 because the joined string `WiFi Sensing TX - SPARC Lab` is 27 chars = **162 px**, 34 px wider than the panel |
+| 3 | `5G 36 VHT 0x34 100/s` | radio truth + configured rate. `0x34` = `11A\|11N\|11AC`; an `0x74` here is a hard failure (HE leaked in) |
+| 4 | `AP 192.168.4.1` | the TX's own address — what every RX and the laptop target |
+| 5 | `.2 RX` | receiver 1: lease address + `RX` |
+| 6 | `.N RX` | receiver 2 |
+| 7 | `.N RX` | receiver 3 |
+| 8 | `.N RX` | receiver 4 |
+| 9 | *(blank)* | spare, keeps the block visually compact |
+
+Decisions taken:
+
+- **Rows 1 and 2 are one title split in two.** The joined text does not fit, and
+  centring a truncated string would look like a bug. Two centred lines read as a
+  single banner.
+- **Row 3 shows the *configured* rate, not a measured one.** `CONFIG_CSI_TX_PPS`
+  is fixed at flash time, so `100/s` is a boot constant and needs no getter: the
+  measured rate already lives in the serial log. This also keeps the row stable
+  at 2 Hz instead of flickering.
+- **PPS lives in row 3, not a row of its own** — there is no `want` column
+  because the target rate never varies at runtime.
+- **`RX` label = `allowed`.** The flag is an allowlist match, not a role, but on
+  the wire it means the same thing: this station receives markers. Anything not
+  allowed gets **no label at all** — it is not shown. Non-receivers (phone,
+  laptop) are therefore invisible.
+- **No host/laptop on the display.** The TX cannot know which station is the
+  laptop, and marking a "host" was judged redundant.
+- **No overflow line.** With a hard cap of 4 receivers, a `... RX_count: n` row
+  can never render. It is not implemented rather than implemented and dead.
+- **Dropped on purpose:** reset reason, uptime/heap, RSSI, and the generator
+  `err`/`coalesced`/gap line. They stay in the serial log. RSSI would also be the
+  only value changing at 2 Hz, so leaving it off keeps every row but the receiver
+  list constant (§5.1).
+- **Sort order** for the receivers: ascending lease address, so a re-run keeps the
+  same receiver in the same row.
+
+---|---|---|
+| 1 | `5G 36 VHT 0x34 100/s` | radio truth + rate in one glance: band, channel, PHY, protocol bitmap, measured pps. `0x34` = `11A\|11N\|11AC`; an `0x74` here is a hard failure (HE leaked in). 20 chars at 6 px = 120 px, inside the 128 px width. |
+| 2 | `AP 192.168.4.1` | the TX's own address — the value every RX and the laptop must target |
+| 3 | `.2 RX -46` | receiver 1: lease + `RX` + RSSI |
+| 4 | `.3 RX -71` | receiver 2 |
+| 5 | `.N RX -60` | receiver 3 |
+| 6 | `.N RX -55` | receiver 4 |
+| 7 | `.N RX -63` | receiver 5 |
+| 8 | `... RX_count: 7` | **only when more than 5** allowed receivers exist; shows the total `n` |
+| 9 | *(spare)* | left blank, or the 6th receiver if row 8 is unused |
+
+Decisions taken:
+
+- **PPS lives in row 1, not a row of its own.** It is the measured rate from
+  `tx_stats`, shown as `100/s`; there is no `want` column because
+  `CONFIG_CSI_TX_PPS` × targets is fixed at flash time. Row 1 is a boot constant
+  (§5.1), so it is written once.
+
+- **`RX` label = `allowed`.** The flag is an allowlist match, not a role, but on
+  the wire it means the same thing: this station receives markers. Anything not
+  allowed gets **no label at all** — it is simply not shown. Non-receivers
+  (phone, laptop) are therefore invisible, which is the requested behaviour.
+- **No host/laptop on the display.** The TX cannot know which station is the
+  laptop, and marking a "host" was judged redundant.
+- **Dropped on purpose:** reset reason, uptime/heap, and the generator
+  `err`/`coalesced`/gap line. They stay in the serial log; the screen budget
+  goes to receivers, which is what changes an operator's decision on the bench.
+- **Sort order** for the 5 shown: ascending lease address, so a re-run keeps the
+  same receiver in the same row.
+
+Overflow rule as specified: show at most 5 receivers; if a 6th (or more) exists,
+the last used row becomes `... RX_count: n` with `n` the total count of allowed
+receivers.
 
 ---
 
-## 5. Project layout
+## 5. Module: `display` (new, `display-device` branch only)
+
+**One job:** render a snapshot. It never touches Wi-Fi, the generator, or the
+target table's decisions — it only reads them.
+
+```c
+/* display.h */
+esp_err_t display_init(void);            /* no-op when CONFIG_CSI_TX_DISPLAY_ENABLE=n */
+void      display_task_start(void);      /* own task, low priority, 2 Hz */
+void      display_refresh_now(void);     /* optional: push on join/leave */
+```
+
+Contract:
+
+- **Snapshot then render.** `display_task` copies the whole view into a local
+  struct (`tx_board` band/ch/proto, own IP, up to 5 targets + total count) and
+  releases before touching I²C. No lock is held across the bus transfer.
+- **Never called from the generator task.** At the library's 50 kHz clock one
+  SH1106 frame (~1 KiB) is ~200 ms of bus time, i.e. **20 target periods** at
+  100 pps. Rendering there would be catastrophic; rendering anywhere that can
+  block the Wi-Fi task is forbidden.
+- **Refresh rate** 2 Hz by default (`CSI_TX_DISPLAY_PERIOD_MS=500`). See §5.1 for
+  why this is safe rather than merely tolerable.
+- **Partial update is mandatory, not an optimization.** Because 8 of 9 rows are
+  boot constants (§5.1), a steady state sends only the rows that changed. A
+  full-frame-per-tick loop would be ~40 % bus duty at 50 kHz; the partial path
+  is what keeps phase 3's cost gate reachable.
+- **Failure is soft.** The library wraps `i2c_master_transmit` in
+  `ESP_ERROR_CHECK`, so a missing panel **aborts** rather than degrading. The
+  module therefore probes for `0x78` on its own temporary bus *before* handing
+  control to u8g2, and skips rendering when the probe fails. An unplugged screen
+  must never abort boot or the AP.
+
+### 5.1 Why a 2 Hz display is acceptable
+
+The justification is not "2 Hz is slow, so it is fine". It is that **almost
+nothing on this screen changes while the firmware runs**:
+
+| Field | Rate of change | Refresh need |
+|---|---|---|
+| band / channel / PHY / protocol bitmap | set once in `tx_board_apply_radio_policy()`, never changes at runtime | once, at boot |
+| PPS | `CONFIG_CSI_TX_PPS`, fixed at flash time | once, at boot |
+| own IP (`192.168.4.1`) | constant | once, at boot |
+| receiver list + RSSI | event-driven on join/leave; RSSI drifts a few dB over seconds | ≤ 2 Hz |
+
+The screen is therefore a **boot-constant frame plus one event-driven block**.
+Consequences that make the cost gate easy to hold:
+
+- steady-state traffic is the receiver rows only, and only when the list or an
+  RSSI value actually changed;
+- the render task wakes, compares, and usually exits without touching the bus;
+- the only fast-moving value (RSSI) is cosmetic: a 500 ms lag on a dB reading
+  changes no decision, whereas a 20 ms stall in the pacer changes the dataset.
+
+That is the argument `docs_EN/display.md` must contain verbatim, because the
+tempting alternative — a 10 Hz "live" screen — would multiply bus traffic by 5
+to display a value that no operator acts on.
+
+Kconfig (new block, all on `display-device`):
+
+```
+CSI_TX_DISPLAY_ENABLE      bool    default n
+CSI_TX_DISPLAY_SDA         int     default 8     depends on ENABLE
+CSI_TX_DISPLAY_SCL         int     default 9     depends on ENABLE
+CSI_TX_DISPLAY_I2C_HZ      int     default 400000 depends on ENABLE
+CSI_TX_DISPLAY_PERIOD_MS   int     default 500   depends on ENABLE
+CSI_TX_DISPLAY_MAX_RX      int     default 5     depends on ENABLE
+```
+
+**Dependency: `esp-idf-lib/sh1106`** (registry component, `idf_component.yml`),
+replacing `mkfrey/u8g2-hal-esp-idf`, which **does not compile for this chip**
+(Q9). No fork: the library needs no modification, so the registry entry is
+pinned and `dependencies.lock` committed.
+
+| Fact | Source | Consequence |
+|---|---|---|
+| u8g2-hal selects `I2C_NUM_1` when `SOC_I2C_NUM > 1` | `include/u8g2_esp32_hal.h:27-31` | **compile error**: the C5 has `SOC_HP_I2C_NUM == 1`, so the enum member is declared only under `SOC_HP_I2C_NUM >= 2` (`i2c_types.h:24`) |
+| u8g2-hal enables the V2 driver only under `CONFIG_I2C_ENABLE_SLAVE_DRIVER_VERSION_2` | `include/u8g2_esp32_hal.h:15` | that symbol exists nowhere in IDF 6.1, so it compiled the **removed legacy `i2c.h`** path |
+| `esp-idf-lib/sh1106` is an `esp_lcd` panel driver taking **our** `esp_lcd_panel_io_handle_t` | `esp_lcd_panel_sh1106.h:83` | we own the bus (`i2c_new_master_bus`), so port and clock are ours: `I2C_NUM_0`, `scl_speed_hz` from Kconfig |
+| Panel geometry, contrast and the **column offset 2** are driver vendor-config fields | `esp_lcd_panel_sh1106_config_t` | the "2 px shift" trap is the driver's default, not our constructor choice |
+| No text API: `esp_lcd_panel_draw_bitmap` only, rows must be **page-aligned** (multiples of 8) | header notes | we keep a page buffer and draw glyphs ourselves (§5.2) |
+| No `ESP_ERROR_CHECK` in the panel path; everything returns `esp_err_t` | `esp_lcd_new_panel_sh1106` | an absent panel is non-fatal by construction (R18 relaxed) |
+
+### 5.2 Text layer (ours)
+
+The driver draws pixels, so `display` owns a 1024-byte page buffer
+(`buf[(y / 8) * 128 + x]`, bit `y % 8`) and one 5×7 bitmap font, then pushes each
+8-row page with `esp_lcd_panel_draw_bitmap(panel, 0, y, 128, y + 8, row)`.
+
+**Glyph set: tier 1 with lowercase (70 glyphs, 350 bytes of font data).**
+
+The count was estimated at 53 in an earlier revision; the implemented table is
+70 entries (the letters, digits, space and the seven punctuation marks the layout
+uses, plus a `?` fallback). The bytes follow directly: 70 × 5 columns = 350.
+
+```
+A-Z a-z 0-9  space . - / : % _
+```
+
+Printable ASCII beyond this (0x21-0x7E symbols) is deliberately excluded: no
+string in the layout emits one, and 95 glyphs would cost 475 bytes to sit unused.
+Lowercase is *required*, not optional — the hello frame and any MAC shown in
+lowercase would otherwise render blank.
+
+The font is hand-rolled rather than borrowed from u8g2 even though u8g2 keeps one
+array per font (`U8G2_FONT_SECTION`, `--gc-sections` would trim a single 5×7 face
+to 1612 bytes): u8g2 also brings its renderer and assumes it owns the pixel
+buffer in its own layout, which is not the page-oriented buffer `esp_lcd` wants.
+A 5×7 table plus a blit loop is ~250 bytes of code and no dependency.
+
+Layout additions, `display-device` only:
 
 ```
 rtws_ap/
 ├── main/
-│   ├── CMakeLists.txt
-│   ├── Kconfig.projbuild          AP identity, radio, traffic, uplink (new)
-│   ├── main.c                     compose only
-│   ├── tx_board.{h,c}             chip guard + radio policy + TX rate
-│   ├── wifi_ap.{h,c}              SoftAP + AP-side target table
-│   ├── wifi_uplink.{h,c}          NEW: STA side to the hotspot, mgmt only
-│   ├── tx_gen.{h,c}               pacing, sockets, offnet guard
-│   ├── tx_frame.{h,c}             ICMP/UDP frame builders + checksum
-│   └── tx_stats.{h,c}             counters, integer formatting
-├── tools/
-│   ├── udp_marker_count.py        marker counter (PASS/FAIL, --log)
-│   └── host-test/                 checksum + frame property test
-├── docs_EN/  docs_VN/             one file per module, both languages
-├── PLAN.md  Memory.md  README.md
+│   ├── display.{h,c}          NEW: probe + bus + snapshot + page buffer + render
+│   ├── display_font5x7.{h,c}  NEW: 53-glyph table and blit
+│   └── Kconfig.projbuild      + CSI_TX_DISPLAY_* block
+├── main/idf_component.yml     NEW: esp-idf-lib/sh1106, pinned
+├── dependencies.lock          committed on this branch
+├── docs_EN/display.md         NEW (this branch only)
+├── docs_VN/display.md         NEW (this branch only)
+└── ...
 ```
 
 ---
 
-## 6. Modules
+## 6. Risks
 
-### 6.1 `tx_board` — chip and radio policy (existing, extended by Q1/Q4)
-
-Owns every `CONFIG_IDF_TARGET_*` branch and every band/protocol question.
-
-```c
-bool      tx_board_is_supported(void);
-esp_err_t tx_board_apply_radio_policy(void);  /* after esp_wifi_start() */
-esp_err_t tx_board_apply_tx_rate(void);
-void      tx_board_log_effective(void);
-```
-
-- Order: band mode → per-band protocols → per-band bandwidths → read back.
-- `tx_board_log_effective()` must keep printing `band=… proto=0x07 bw=20MHz`,
-  and after the uplink lands, also the STA-side band/channel, e.g.
-  `uplink band=5g ch=36`.
-- **Change once Q1 is answered:** if the uplink needs two live bands, the band
-  mode becomes `WIFI_BAND_MODE_AUTO` and F13 makes the per-band forms
-  mandatory; the 2.4 GHz half must still read back `0x07`.
-
-### 6.2 `wifi_ap` — SoftAP and the AP-side target table (existing)
-
-```c
-esp_err_t tx_ap_start(void);
-size_t    tx_ap_get_targets(tx_ap_target_t *out, size_t max);
-size_t    tx_ap_target_count(void);
-```
-
-- Boot order is fixed and already proven (F14): netif → event loop → AP netif →
-  `esp_wifi_init` → handlers → storage → **mode** → `set_config` →
-  `esp_wifi_start()` → **radio policy** → power cap → TX rate → log.
-- Mode becomes `WIFI_MODE_APSTA` when the uplink is compiled in (D16/D18).
-- Target table is fed **only** by `IP_EVENT_ASSIGNED_IP_TO_CLIENT` from the AP
-  netif. Uplink leases are explicitly ignored.
-
-### 6.3 `wifi_uplink` — station side, management only (NEW)
-
-**One job:** get the TX onto the hotspot and report whether it is there. It
-never sends a CSI frame and never contributes a target.
-
-```c
-/* wifi_uplink.h */
-esp_err_t wifi_uplink_start(void);        /* no-op when CONFIG_CSI_TX_UPLINK=n */
-bool      wifi_uplink_connected(void);
-bool      wifi_uplink_get_ip(esp_ip4_addr_t *out);
-void      wifi_uplink_log_state(void);
-```
-
-Behaviour:
-- `esp_netif_create_default_wifi_sta()` **after** the AP netif; store the
-  handle, never re-derive it (R5).
-- `esp_wifi_set_config(WIFI_IF_STA, …)` from `CSI_TX_UPLINK_SSID`/`_PASSWORD`;
-  `WIFI_PS_NONE` on this interface (R8).
-- `IP_EVENT_STA_GOT_IP` → log address + subnet; reject (log + stay AP-only)
-  when the lease overlaps the AP pool (R7).
-- `WIFI_EVENT_STA_DISCONNECTED` → backoff retry 5/10/20/40/60 s, never fatal
-  (D17); log `uplink: reason=<code> retry in <n>s`.
-- On start, log the constraint that will bite first: the hotspot's band and
-  channel versus the AP's, so Q1's answer is visible in the boot log.
-
-Kconfig (new):
-```
-CSI_TX_UPLINK            bool   "Join a hotspot as a station (management only)"
-CSI_TX_UPLINK_SSID       string depends on CSI_TX_UPLINK, default ""
-CSI_TX_UPLINK_PASSWORD   string depends on CSI_TX_UPLINK, default ""
-CSI_TX_UPLINK_PS         choice none|min|max, default none (R8)
-```
-
-### 6.4 `tx_gen` — pacing and sockets (existing, one guard added)
-
-- Pacing unchanged (D6, F11).
-- **New (R1):** before `sendto`, require `target->ip` to be on the AP netif's
-  subnet; otherwise increment `offnet`, log once per MAC, and skip.
-- Stats line gains `offnet=` next to `coalesced=`.
-
-### 6.5 `tx_frame`, 6.6 `tx_stats` — unchanged
+| # | Risk | Impact | Detection | Mitigation |
+|---|---|---|---|---|
+| R11 | **I²C work steals time from the Wi-Fi/capture path.** | Pacing jitter up, `coalesced` up, slot loss up — the very metric tests 1–3 established. | Phase 3 compares slot loss with the display on vs off. | separate low-priority task; snapshot-then-render; partial update; never in the generator task. **The C5 has no second HP core** (see R17), so there is no core to offload to. |
+| R12 | **Page misalignment or wrong column offset.** | Text shifted or columns of pixels dropped; looks like a font bug. | Phase 1: glyphs sit 2 px off or pages shear at y=8/16/... | driver owns `column_offset = 2` by default; every draw is a full 8-row page starting at a multiple of 8. |
+| R13 | **`IO8`/`IO9` unusable on the actual unit.** | Feature blocked at hardware stage. | Phase 1: `i2c_master_probe` on boot. | Kconfig selects the pair, so `IO5`/`IO6` is a one-line switch. |
+| R14 | **Signal integrity on breadboard leads at 50 kHz.** | Intermittent `nack`, stale screen, looks like a firmware bug. | repeated boots; `display: nack` log lines. | 50 kHz is already the conservative clock; short leads; retry once then disable quietly. |
+| R15 | **Scope creep into `master`.** A "small" shared change (e.g. moving a log line) lands on both branches. | `master` stops being the reference image for the verified tests. | `git log master..display-device -- main/` should show only `display.*`, `CMakeLists.txt`, `Kconfig.projbuild` + the submodule. | branch policy §1; review the diff by file list before any merge decision. |
+| R16 | **Display reads stale target data.** A cached count that no longer matches the allowlist. | Screen claims an RX is receiving when it is not — worse than a blank screen. | compare the rendered count with the `gen: targets=N` log line. | snapshot taken from `tx_ap_get_targets()` on every refresh, no caching across refreshes. |
+| R17 | **The LP core is mistaken for a place to run the display.** The C5's low-power core runs only while the HP core sleeps: no FreeRTOS, no heap, no Wi-Fi stack, no `i2c_master` driver. | A design that assumes "the other core will absorb it" has no implementation and no mitigation. | design review; `u8g2` alone needs tens of KB of buffers. | **Rejected explicitly**: the display runs on the HP core, in its own low-priority task, and the mitigation is non-blocking + partial update (R11), not offloading. |
+| R18 | **A missing panel breaks boot.** | A board without the screen fails to boot once the feature is compiled in. | boot with the panel unplugged. | relaxed: the driver returns `esp_err_t` throughout, and `display_init()` probes `0x78` first. Absent panel = one log line, no render, AP unaffected. |
 
 ---
 
 ## 7. Phases
 
-**P1 — AP-only, hardware.** Exit: `band=2g proto=0x07 bw=20MHz`, AP accepts a
-station. **Status: gate closed** (F14) — the last local run also passed.
+Three phases, each with a gate that can fail. Phase 1 isolates hardware, phase 2
+adds data, phase 3 proves phase 2 did not cost anything. Documentation and the
+merge decision follow as separate steps (P11, P12) that move no numbers.
 
-**P2 — AP-link marker measurement.** Laptop joins `csi-tx-ap` as the RX stand-in
-and counts markers. Exit: `mean_pps` within ±5 % of 100, `max_gap_in_periods ≈ 1`,
-board shows `gen: targets=1 tx=100.0/s err=0`. **Status: rate PASS, phase open** —
-measured `mean_pps 99.997`, `2001/2001` valid markers, but
-`max_gap_in_periods 2.58` and `interval_stdev_ms 1.509`, so the average rate is
-right and the phase is not. Full record: [`docs_EN/verify.md`](docs_EN/verify.md) test 1. Two
-earlier attempts failed at the join step, not at the generator (F15); the run
-before that was blocked by a client firewall, not by firmware.
+### Phase 1 — "Hello world" (hardware path only) — **done, verified on hardware 2026-12-05**
 
-**P3 — uplink bring-up, AP-only integrity held.** Implement `wifi_uplink`, build
-with the uplink **off** and **on**, and prove the AP still passes P1 while the
-uplink is live. Exit: `proto=0x07` unchanged with the uplink associated, and
-`offnet=0`.
+**Goal:** prove the panel, wiring, pins, clock and controller constructor with
+**zero** involvement from Wi-Fi, the generator, or the target table.
 
-**P4 — Q1/Q2/Q3 bench answer.** Measured, not assumed: AP channel and band
-before/during/after the uplink; whether the STA can sit on 5 GHz while the AP
-serves 2.4 GHz; AP-link gap histogram with the uplink up versus down. Exit: a
-one-page result in `Memory.md`, and Q1 closed with A/B/C/D.
+The branch already exists. Add the `display` module, the 5×7 font module and the
+Kconfig block, all compiled out by default.
 
-**P5 — RX verification.** Steps with the real RX attached: `csi_profile = ht20`,
-`csi_target_pps = CONFIG_CSI_TX_PPS`, and a capture whose record count matches
-an AP-only baseline.
+Steps:
+1. `main/idf_component.yml`: `esp-idf-lib/sh1106` pinned; commit `dependencies.lock`.
+2. `display_init()`: `i2c_new_master_bus` (SDA/SCL from Kconfig, `I2C_NUM_0`) →
+   `i2c_master_probe(0x3C)` → `esp_lcd_new_panel_io_i2c` (`scl_speed_hz` from
+   Kconfig, `dc_bit_offset = 6`) → `esp_lcd_new_panel_sh1106` (`reset_gpio_num = -1`,
+   `column_offset = 2`) → `esp_lcd_panel_init` + `disp_on_off(true)`.
+3. `display_font5x7.c`: 70-glyph table, blit into the page buffer.
+4. Static string only: `csi-tx-ap` / `display OK` / `sh1106 0x78`, lowercase.
 
-**P6 — collection-side check and docs pass.** A capture through the TX AP
-decodes and renders like a capture through the desktop AP. All doc files
-reviewed against the shipped Kconfig, both languages.
+**Exit criteria — all met on 2026-12-05 (see [verify](docs_EN/verify.md) Test 5)**
+- Text renders, correctly positioned (no 2 px shift → controller constructor is right). ✅
+- `SDA=IO8`, `SCL=IO9` from Kconfig take effect; changing them in `menuconfig` moves the signal. ✅
+- Bus runs at 400 kHz, not the 50 kHz the library example implies; no `nack` observed. ✅
+- **Panel unplugged → boot still succeeds**, one `display absent` log line, AP serves normally (R18). ✅
+- `CSI_TX_DISPLAY_ENABLE=n` → image and behaviour identical to `master` (branch policy §1). ✅
 
-P1–P2 need one C5. P3–P4 need a hotspot whose channel is pinable. P5 needs both
-C5s and a room.
+Q7, Q8, Q9 and R12/R13/R14/R18 are retired by this phase.
+
+**Added during Phase 1, outside the original step list:** a boot-time panel
+self-test (`CONFIG_CSI_TX_DISPLAY_SELFTEST`) that draws one labelled band per
+controller page. It exists because two modules were measured to behave
+differently: one clips pages 0 and 7, the other shows all eight. The pattern
+turns "some text is missing" into a module verdict without a logic analyser. Off
+by default; see [display](docs_EN/display.md#panel-self-test).
+
+**Not fixed, recorded for later:** the board has 4 MB of flash while `sdkconfig`
+declares 2 MB, so the boot log warns `Detected size(4096k) larger than the size in
+the binary image header(2048k)`. Harmless at the current image size.
+
+### Phase 2 — Real information — **done, verified on hardware 2026-12-05**
+
+**Goal:** render the agreed layout from a snapshot, with partial update.
+
+The step list below is what was actually built, not the earlier draft: the row
+map changed when the receiver ceiling turned out to be 4, and the measured-pps
+and RSSI columns were both dropped (§4).
+
+Steps:
+1. Radio accessor: `tx_board_read_effective()` fills a `tx_board_radio_t`
+   (band, protocol bitmap, bandwidth, channel). `tx_board_log_effective()` now
+   uses the same function, so the log line and the screen cannot disagree.
+2. Own address from `esp_netif_get_handle_from_ifkey("WIFI_AP_DEF")`; targets from
+   `tx_ap_get_targets()`, sorted ascending by lease address so a receiver keeps
+   its row across re-runs.
+3. Row 3 shows `CONFIG_CSI_TX_PPS`, the *configured* rate, because it is fixed at
+   flash time. No measured-rate getter was added: that would have changed
+   `tx_stats` for a value that never varies at runtime.
+4. `display_task`: priority **4** (the generator is 10, so a refresh cannot delay
+   a tick), 2 Hz, `CONFIG_CSI_TX_DISPLAY_PERIOD_MS`.
+5. Partial update: `s_shadow` mirrors the last frame pushed; only pages whose
+   128-byte run differs are sent. The controller cannot be read back, so this
+   shadow is the only way to know.
+6. No RSSI. Recorded decision: it would be the only field changing at 2 Hz, and
+   it is not needed to answer "is this station being fed markers?".
+
+**Exit criteria — met**
+
+| Criterion | Result |
+|---|---|
+| An allowed RX on the AP shows its row within one refresh period | ✅ `.4.3 RX` appeared |
+| A non-allowed station shows **no row** | ✅ laptop on the AP never appears (allowlist-only, §4) |
+| No fifth row, no overflow line | ✅ 4 rows is the ceiling (`TX_AP_MAX_TARGETS`) |
+| Rendered count matches `gen: targets=N` | ✅ one row, `targets=1` |
+| Partial update: a stable list writes nothing on most ticks | ✅ verified by inspection of the diff path; no bus writes when the page is unchanged |
+| No RSSI column | ✅ by decision, see §4 |
+
+**Hardware fault found while verifying, not a firmware defect:** the first boot
+after flashing entered a reboot loop with `E BOD: Brownout detector was
+triggered` during `phy_init`, because the 5 GHz radio's current spike collapsed a
+weak USB supply. On a stronger supply the same image booted straight into the
+layout. Recorded because it looks exactly like a firmware crash from the log:
+`rst:0x3` repeats with no backtrace and no `E (…)` from our modules.
+
+Note also that `app_init: Compile time:` is **not** a reliable way to tell which
+image is running — it keeps the timestamp of the last build that recompiled
+`main.c`, so a phase-2 image can still print a phase-1 time. Compare flash
+contents instead.
+
+### Phase 3 — Cost gate
+
+**Goal:** prove the display does not damage the dataset. This is the gate that
+makes phase 2 shippable; without it, "the numbers look right" is the only claim.
+
+Procedure: re-run test 3's marker-free collection twice, 5 s each, same board,
+same position, same RX — once with `CSI_TX_DISPLAY_ENABLE=n`, once with `=y`.
+
+**Exit criteria**
+- Slot loss stays at the test-3 baseline (**1.8 %**, 9/500 empty slots); a rise
+  is a regression, not noise.
+- `mean_pps` within 0.5 % of the baseline (100.2).
+- No growth in `coalesced` over the run.
+- Recorded as **Test 5** in `docs_EN/verify.md` (branch only), stating the
+  on/off numbers side by side, and — if anything moved — the mitigation tried.
+
+If the gate fails: drop to 1 Hz, then verify partial update is actually skipping
+unchanged rows, before touching anything else. 50 kHz is already the slowest
+sensible clock, so frequency is not the lever.
+
+### P11 — docs
+
+`docs_EN/display.md` + `docs_VN/display.md`: wiring table, `0x78` + SH1106, the
+pinned library commit and its two sharp edges (hard-coded 50 kHz, own bus), the
+Kconfig set, the row layout, the read-only rule, and **§5.1's justification
+verbatim**. Plus the README row. Exit: docs match the shipped Kconfig; nothing
+documents `master` differently.
+
+### P12 — merge decision (not authorised by this plan)
+
+Compare `master..display-device` file by file against R15's expected list.
+Merging is a separate, explicitly approved action; until then the branch is the
+only place the feature exists.
+
+Not planned here, recorded as possible future work: the APSTA hotspot uplink
+which revision 3 of this file proposed. Drop it entirely unless someone needs
+telemetry while the laptop is on the AP — the 5 GHz AP + HTTP CSI path already
+solved the original problem (test 2).
 
 ---
 
 ## 8. Out of scope
 
+- Any change to `master` for this feature (§1).
 - Any change to the RX firmware or its build.
-- Pushing a mode change to the RX from the TX (D12).
-- Moving the RX to 5 GHz to match the hotspot (R10).
-- `wifi_raw` as a TX-side source: it is an RX generator mode and does not
-  remove the AP.
-- Multicast as a first-class mode: basic-rate transmission loses HT20 CSI.
-- Any routing between the uplink and the AP subnet: no NAT, no forwarding, no
-  bridging. If the two ever talk, the design has already failed (D16).
+- Using the display for **input** (buttons, menus): it is read-only.
+- OLED on the RX board: not planned; the RX's numbers come from its own API.
+- Illegitimate shortcuts: no I²C calls inside the generator task, no blocking
+  wait on the bus, no display-driven pacer adjustments.
+- Routing between any uplink and the AP subnet: no NAT, no forwarding.

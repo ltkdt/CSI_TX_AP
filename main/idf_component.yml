@@ -1,0 +1,5 @@
+dependencies:
+  idf:
+    version: ">=6.0"
+  esp-idf-lib/sh1106:
+    version: "^1.0.0"

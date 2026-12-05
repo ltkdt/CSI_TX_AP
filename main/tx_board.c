@@ -148,8 +148,12 @@ esp_err_t tx_board_apply_tx_rate(void)
 #endif  /* neither fixed rate selected */
 }
 
-void tx_board_log_effective(void)
+void tx_board_read_effective(tx_board_radio_t *out)
 {
+    if (out == NULL) {
+        return;
+    }
+
     wifi_band_mode_t band_mode = WIFI_BAND_MODE_AUTO;
     wifi_protocols_t protocols = {0};
     wifi_bandwidths_t bandwidths = {0};
@@ -161,22 +165,31 @@ void tx_board_log_effective(void)
     (void)esp_wifi_get_bandwidths(WIFI_IF_AP, &bandwidths);
     (void)esp_wifi_get_channel(&primary, &second);
 
-    const char *mode_name =
-        band_mode == WIFI_BAND_MODE_2G_ONLY ? "2g" :
-        band_mode == WIFI_BAND_MODE_5G_ONLY ? "5g" : "auto";
-    const uint16_t active = TX_BOARD_BAND_IS_5G ? protocols.ghz_5g
-                                                : protocols.ghz_2g;
     const wifi_bandwidth_t bw = TX_BOARD_BAND_IS_5G ? bandwidths.ghz_5g
                                                     : bandwidths.ghz_2g;
+
+    out->band      = band_mode == WIFI_BAND_MODE_2G_ONLY ? "2g" :
+                     band_mode == WIFI_BAND_MODE_5G_ONLY ? "5g" : "auto";
+    out->proto     = TX_BOARD_BAND_IS_5G ? protocols.ghz_5g : protocols.ghz_2g;
+    out->bandwidth = bw == WIFI_BW20 ? 20 : 0;
+    out->channel   = primary;
+}
+
+void tx_board_log_effective(void)
+{
+    tx_board_radio_t radio;
+    tx_board_read_effective(&radio);
 
     /* One line, the acceptance gate: band, protocol bitmap and width of the
      * band that is actually in use. 0x40 anywhere means AX survived. */
     ESP_LOGI(TAG, "band=%s proto=0x%02x bw=%dMHz ch=%d",
-             mode_name, (unsigned)active, bw == WIFI_BW20 ? 20 : 0, primary);
+             radio.band, (unsigned)radio.proto, radio.bandwidth, radio.channel);
 
+    wifi_band_mode_t band_mode = WIFI_BAND_MODE_AUTO;
+    (void)esp_wifi_get_band_mode(&band_mode);
     if (band_mode != (TX_BOARD_BAND_IS_5G ? WIFI_BAND_MODE_5G_ONLY
                                           : WIFI_BAND_MODE_2G_ONLY)) {
         ESP_LOGW(TAG, "band mode %s does not match the built band %s",
-                 mode_name, TX_BOARD_BAND_NAME);
+                 radio.band, TX_BOARD_BAND_NAME);
     }
 }

@@ -51,7 +51,7 @@ to the system rather than to one file:
 
 | Document | Contents | Docs |
 |---|---|---|
-| **Verify** | Hardware acceptance log: test 1 (TX AP + UDP marker path, laptop as stand-in RX, **PASS** with an open pacing-phase issue), test 2 (5 GHz AP + stock ESPectre RX + HTTP CSI pull, **PASS**), test 3 (TX + RX boards over a runtime collection) | [EN](docs_EN/verify.md) · [VN](docs_VN/verify.md) |
+| **Verify** | Hardware acceptance log: test 1 (TX AP + UDP marker path, laptop as stand-in RX, **PASS** with an open pacing-phase issue), test 2 (5 GHz AP + stock ESPectre RX + HTTP CSI pull, **PASS**), test 3 (marker-free collect end-to-end, **PASS**, 1.8 % slot loss), test 4 (TX + RX in an open room), test 5 (SH1106 display bring-up, **PASS**), test 6 (live status layout, **PASS**) | [EN](docs_EN/verify.md) · [VN](docs_VN/verify.md) |
 
 Tools that need no ESP-IDF:
 

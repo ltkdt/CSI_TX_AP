@@ -156,4 +156,95 @@ menu "CSI TX access point"
         range 1 600
         default 5
 
+    menu "Status display (SH1106 OLED, branch display-device)"
+
+        config CSI_TX_DISPLAY_PROBE_ONLY
+            bool "Boot with an I2C bus scan only (no panel driver)"
+            default n
+            help
+                Phase-1 bring-up aid, and the only mode an unpopulated board
+                needs. Brings up the I2C bus and scans every address in
+                0x08..0x77, logging what answers and the raw error for the
+                empty ones at debug level.
+
+                It does NOT pull the esp_lcd/sh1106 component, does NOT need the
+                panel to be present, and does not draw anything. Use it to prove
+                wiring and pins before anything uses the panel driver.
+
+                Mutually exclusive with CSI_TX_DISPLAY_ENABLE: the scan is a
+                diagnostic, the driver is the feature.
+
+        config CSI_TX_DISPLAY_ENABLE
+            bool "Render status on an I2C OLED"
+            default n
+            help
+                Adds a read-only 128x64 status screen: radio truth, the AP's own
+                address, and the receivers that are actually being fed traffic.
+
+                Off by default so this branch builds and behaves exactly like
+                master when the module is absent. The display runs in its own
+                low-priority task and never blocks the generator.
+
+                Requires the esp-idf-lib/sh1106 component, declared in
+                main/idf_component.yml.
+
+        config CSI_TX_DISPLAY_SELFTEST
+            bool "Draw the page-band self-test instead of the hello frame"
+            default n
+            depends on CSI_TX_DISPLAY_ENABLE
+            help
+                Replaces the boot frame with eight labelled bands, one per
+                controller page: P0..P7 top to bottom, each followed by a bar
+                whose length and indent are unique to that page.
+
+                Use it to check a panel you have not used before. A correct
+                module shows all eight bands, P0 at the very top and P7 at the
+                very bottom, with the bars growing steadily. A band that is
+                clipped at the top or bottom edge means the module's glass
+                window is shorter than 64 rows (seen on one module during
+                bring-up); a label that is missing in the middle or a bar out of
+                sequence means a wiring or controller fault.
+
+        config CSI_TX_DISPLAY_SDA
+            int "I2C SDA GPIO"
+            range 0 28
+            default 8
+            depends on CSI_TX_DISPLAY_ENABLE || CSI_TX_DISPLAY_PROBE_ONLY
+            help
+                IO8 and IO9 are free on the ESP32-C5-Mini header. Do not pick
+                IO0 (strapping), IO10/IO11 (UART TXD/RXD), IO23/IO24 (flash/RGB)
+                or IO28 (BOOT button).
+
+        config CSI_TX_DISPLAY_SCL
+            int "I2C SCL GPIO"
+            range 0 28
+            default 9
+            depends on CSI_TX_DISPLAY_ENABLE || CSI_TX_DISPLAY_PROBE_ONLY
+
+        config CSI_TX_DISPLAY_I2C_HZ
+            int "I2C clock (Hz)"
+            default 400000
+            depends on CSI_TX_DISPLAY_ENABLE || CSI_TX_DISPLAY_PROBE_ONLY
+            help
+                Applied to the esp_lcd panel IO (scl_speed_hz). Drop to 100000 if
+                the panel nacks over long breadboard leads.
+
+        config CSI_TX_DISPLAY_PERIOD_MS
+            int "Refresh period (ms)"
+            range 200 5000
+            default 500
+            depends on CSI_TX_DISPLAY_ENABLE
+            help
+                2 Hz by default. Eight of the nine rows are boot constants, so a
+                steady state writes only the receiver rows that changed; the only
+                fast-moving value is RSSI.
+
+        config CSI_TX_DISPLAY_MAX_RX
+            int "Receivers shown before the RX_count overflow line"
+            range 1 6
+            default 5
+            depends on CSI_TX_DISPLAY_ENABLE
+
+    endmenu
+
 endmenu

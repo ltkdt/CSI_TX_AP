@@ -13,6 +13,9 @@ with one job, and each has its own page here and in [`docs_VN/`](../docs_VN).
 | Frames | `main/tx_frame.c` | Payload builders: ICMP echo, UDP marker | Traffic |
 | Stats | `main/tx_stats.c` | Counters and the integer-only rate log | Diagnostics |
 | Main | `main/main.c` | Composition only: NVS → AP → generator | — |
+| Display † | `main/display.c` | SH1106 128×64 status screen over I2C: bus, page buffer, flush | Display |
+| Font † | `main/display_font5x7.c` | 5×7 glyph table (70 glyphs), character → 5 columns | — |
+| I2C scan † | `main/i2c_scan.c` | Probe-only bus scan to prove wiring before the driver | Display |
 
 Off-device tools, which need no ESP-IDF:
 
@@ -20,6 +23,10 @@ Off-device tools, which need no ESP-IDF:
 |---|---|---|
 | `tools/tx_frame_host_test.c` | Property test for the frame builder (checksum, marker, reply filter) | [tx_frame](tx_frame.md#verification) |
 | `tools/udp_marker_count.py` | Counts UDP markers over the air and reports the rate | [marker_counter](marker_counter.md) |
+
+† Only on branch **`display-device`**; see [display](display.md). These are
+absent from `master`, and are compiled out of the branch too unless
+`CONFIG_CSI_TX_DISPLAY_ENABLE=y`.
 
 Design decisions behind this split are in [`../PLAN.md`](../PLAN.md) §2–§4; the
 verified facts every module relies on are in [`../Memory.md`](../Memory.md) §2–§3.

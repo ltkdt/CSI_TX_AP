@@ -14,6 +14,9 @@ duy nhất, và mỗi mô-đun có trang tài liệu riêng ở đây và trong
 | Frames | `main/tx_frame.c` | Bộ dựng payload: ICMP echo, UDP marker | Traffic |
 | Stats | `main/tx_stats.c` | Bộ đếm và log tốc độ chỉ dùng số nguyên | Diagnostics |
 | Main | `main/main.c` | Chỉ lắp ghép: NVS → AP → generator | — |
+| Display † | `main/display.c` | Màn hình trạng thái SH1106 128×64 qua I2C: bus, bộ đệm trang, đẩy khung | Display |
+| Font † | `main/display_font5x7.c` | Bảng glyph 5×7 (70 glyph), ký tự → 5 cột | — |
+| I2C scan † | `main/i2c_scan.c` | Quét bus chỉ để dò, kiểm tra dây trước khi bật driver | Display |
 
 Công cụ ngoài thiết bị, không cần ESP-IDF:
 

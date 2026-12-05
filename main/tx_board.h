@@ -69,5 +69,26 @@ esp_err_t tx_board_apply_radio_policy(void);
  */
 esp_err_t tx_board_apply_tx_rate(void);
 
+/*
+ * The radio settings actually in effect, read back from the driver.
+ *
+ * Filled by tx_board_read_effective(); this is the same data the log line
+ * prints, exposed so the status display shows measured truth rather than the
+ * values the build asked for.
+ */
+typedef struct {
+    const char *band;      /* "2g", "5g" or "auto" */
+    uint16_t    proto;     /* protocol bitmap of the active band; 0x40 = AX leaked */
+    int         bandwidth; /* MHz of the active band, 20 for every supported build */
+    uint8_t     channel;   /* primary channel */
+} tx_board_radio_t;
+
+/*
+ * Read back band mode, protocol bitmap, bandwidth and primary channel.
+ * Call after esp_wifi_start(). Any failed getter is left at zero, so a caller
+ * must treat a zero proto as "unknown", not as a valid value.
+ */
+void tx_board_read_effective(tx_board_radio_t *out);
+
 /* Log band mode, protocol bitmap, bandwidth and rate actually in effect. */
 void tx_board_log_effective(void);
