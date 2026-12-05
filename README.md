@@ -16,6 +16,12 @@ modified, and the recorded CSI stream is byte-compatible with
 [`rt-wireless-sensing`](../rt-wireless-sensing), which continues to own decoding,
 `.npz` export, DSP and visualization.
 
+## Notice
+
+There is another branch called "display-device" that pairs the ESP TX 
+device with an OLED SSH1106 128x64 screen for status monitoring: 
+displaying current PHY profile and IP address of connecting device.
+
 ## Status
 
 **Not compiled or flashed yet.** The host-side property test passes; everything
@@ -123,6 +129,12 @@ biên độ, RSSI và nhịp khung không còn thay đổi giữa các lần ghi
 không bị sửa, và dòng CSI ghi được tương thích byte với
 [`rt-wireless-sensing`](../rt-wireless-sensing), nơi vẫn phụ trách giải mã, xuất
 `.npz`, DSP và hiển thị.
+
+## Chú ý
+
+Có một branch khác tên gọi "display-device" để kết nối ESP TX với màn 
+hình OLED SSH1106 128x64 để theo dõi trạng thái: Hiện thị PHY profile 
+hiện tại và các địa chỉ IP của các thiết bị kết nối.
 
 ## Trạng thái
 
